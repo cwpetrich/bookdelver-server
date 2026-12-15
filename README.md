@@ -78,8 +78,9 @@ The data folder holds two kinds of file:
 
 - `server.json`: the settings, the members and the invites. A member's secret
   is kept only as its SHA-256.
-- `rooms/<code>.jsonl`: each open table's log. A table is deleted after 24
-  hours with nothing happening.
+- `rooms/<code>.jsonl`: each open table: its start, its latest checkpoint
+  (a dive table's), and the moves since. A table is deleted after 24 hours
+  with nothing happening.
 - `library/index.json` and `library/<entry>/<version>.txt`: the scenario
   library. Each entry keeps its last 10 versions, one code a file.
 
@@ -190,11 +191,13 @@ from a phone.
 ## What the server holds, and what you're responsible for
 
 - **Each member's details:** a name they chose, a role, when they joined,
-  and the SHA-256 of a secret their phone made for this server alone. No
-  email, no account, nothing about the device.
+  the SHA-256 of a secret their phone made for this server alone, and how
+  often they went from a table here (left, lost their connection, or held
+  the others up too long). No email, no account, nothing about the device.
 - **Each open table:** the scenario's code, the heroes' copies and every
-  move. As the operator, you can read all of it, including a scenario's
-  hidden monsters.
+  move; at a dive table, its latest checkpoint, the whole dive as it stood.
+  As the operator, you can read all of it, including a scenario's hidden
+  monsters.
 - **Forgetting:** a member who uses **Forget this server** and asks the
   server to forget them is deleted from `server.json`.
 - **Your server, your responsibility:** you answer for what's on it and for
@@ -204,14 +207,15 @@ The program comes with no warranty (see `LICENSE`).
 
 ## Limits
 
-| Limit                          | Value                                  |
-| ------------------------------ | -------------------------------------- |
-| A message                      | 1,000,000 characters                   |
-| Messages from one connection   | 100 a second (more closes it)          |
-| Moves from one connection      | 20 a second (more are refused, `slow`) |
-| A table's log                  | 5,000 entries                          |
-| Tables at once; members        | 200; 1,000                             |
-| A table with nothing happening | closed after 24 hours                  |
+| Limit                          | Value                                             |
+| ------------------------------ | ------------------------------------------------- |
+| A message                      | 1,000,000 characters                              |
+| Messages from one connection   | 100 a second (more closes it)                     |
+| Moves from one connection      | 20 a second (more are refused, `slow`)            |
+| A table's log                  | 5,000 entries since its checkpoint                |
+| A player's connection lost     | their going written after 20 seconds, if not back |
+| Tables at once; members        | 200; 1,000                                        |
+| A table with nothing happening | closed after 24 hours                             |
 
 ## Releases
 

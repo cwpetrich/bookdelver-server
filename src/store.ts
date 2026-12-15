@@ -11,7 +11,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import type { JoinPolicy, MemberRole, ReportReason } from './shared/session-wire.ts'
-import type { RelayEntry } from './shared/relay-wire.ts'
+import type { RelayEntry, TableCheckpoint } from './shared/relay-wire.ts'
 import type { LibraryKind } from './shared/library-wire.ts'
 
 /**
@@ -19,11 +19,15 @@ import type { LibraryKind } from './shared/library-wire.ts'
  * it"): plain files, so a backup is a copy of the folder.
  *
  * - `server.json`: the settings, the members (each secret kept only as its
- *   SHA-256) and the invites. Read and written whole on each change, so the
- *   `invite` command and a running server never undo each other.
- * - `rooms/<code>.jsonl`: an open room, a line for its start (setup and
- *   players) and a line for each entry, appended as it comes; deleted when
- *   the room closes.
+ *   SHA-256, and their goings counted) and the invites. Read and written
+ *   whole on each change, so the `invite` command and a running server never
+ *   undo each other.
+ * - `rooms/<code>.jsonl`: an open room, a line for its start (setup, players,
+ *   whose place is whose and whose phone was here), a line for its latest
+ *   checkpoint if one was taken (lockstep 3), and a line for each entry since,
+ *   appended as it comes. Written again whole at a checkpoint (the entries
+ *   before it let go), a going, and a phone seated; deleted when the room
+ *   closes.
  *
  * Every whole write goes to a temporary file that's then renamed: a pulled
  * plug never leaves half a file.
@@ -44,6 +48,14 @@ export interface StoredMember {
   invite?: string
   /** Banned (SH2): their secret is refused here, and their invites were revoked. */
   banned?: true
+  /**
+   * Their goings at this server's tables, as its relays wrote them (lockstep 3;
+   * docs/proposals/mp-parties.md, section 7): after a `bye`, a line lost, and
+   * held up for others too long. Left out: none.
+   */
+  left?: number
+  lost?: number
+  idle?: number
 }
 
 export interface StoredInvite {
@@ -151,9 +163,22 @@ export class DataFolder {
     return join(this.rooms, `${room}.jsonl`)
   }
 
-  /** An opened room's start, written afresh: its first line. */
-  startRoom(room: string, start: RoomStartLine) {
-    writeWhole(this.roomPath(room), `${JSON.stringify(start)}\n`)
+  /**
+   * An opened room written afresh, whole: its start line, its checkpoint's line
+   * if it has one (lockstep 3), and the entries since it.
+   */
+  writeRoom(
+    room: string,
+    start: RoomStartLine,
+    checkpoint: TableCheckpoint | undefined,
+    entries: readonly RelayEntry[],
+  ) {
+    const lines = [
+      start,
+      ...(checkpoint === undefined ? [] : [{ checkpoint } satisfies CheckpointLine]),
+      ...entries,
+    ]
+    writeWhole(this.roomPath(room), lines.map((l) => `${JSON.stringify(l)}\n`).join(''))
   }
 
   /** An entry, appended. */
@@ -165,9 +190,13 @@ export class DataFolder {
     rmSync(this.roomPath(room), { force: true })
   }
 
-  /** The rooms kept, each read back; a file that doesn't read is left aside (renamed). */
-  keptRooms(): { start: RoomStartLine; log: RelayEntry[] }[] {
-    const out: { start: RoomStartLine; log: RelayEntry[] }[] = []
+  /**
+   * The rooms kept, each read back: its start, its checkpoint if it has one, and
+   * the entries since, numbered on from it. A file that doesn't read is left
+   * aside (renamed).
+   */
+  keptRooms(): KeptRoomFile[] {
+    const out: KeptRoomFile[] = []
     for (const name of readdirSync(this.rooms)) {
       if (!name.endsWith('.jsonl')) continue
       const path = join(this.rooms, name)
@@ -176,15 +205,28 @@ export class DataFolder {
           .split('\n')
           .filter((l) => l !== '')
         const start = JSON.parse(lines[0]!) as RoomStartLine
-        const log = lines.slice(1).map((l, seq) => ({ ...(JSON.parse(l) as RelayEntry), seq }))
         if (typeof start.room !== 'string' || `${start.room}.jsonl` !== name) throw new Error()
-        out.push({ start, log })
+        const second = lines.length > 1 ? (JSON.parse(lines[1]!) as unknown) : undefined
+        const checkpoint = checkpointOf(second)
+        const base = checkpoint === undefined ? 0 : checkpoint.seq + 1
+        const log = lines
+          .slice(checkpoint === undefined ? 1 : 2)
+          .map((l, i) => ({ ...(JSON.parse(l) as RelayEntry), seq: base + i }))
+        out.push({ start, log, ...(checkpoint === undefined ? {} : { checkpoint }) })
       } catch {
         renameSync(path, `${path}.unreadable`)
       }
     }
     return out
   }
+}
+
+/** A room's file read back (`keptRooms`). */
+export interface KeptRoomFile {
+  start: RoomStartLine
+  checkpoint?: TableCheckpoint
+  /** The entries since the checkpoint, or every one, numbered on from it. */
+  log: RelayEntry[]
 }
 
 /** A room's first line in its file. */
@@ -197,8 +239,31 @@ export interface RoomStartLine {
   host: number
   /** Its members' places, by player (who took each), so a seat stays a person's after a restart. */
   owners: (string | null)[]
+  /**
+   * Whose phone was here, by player (`Relay.placesHeld`, lockstep 3): after a
+   * restart, each such player's going waited on again. Left out: a file from
+   * before, nobody's.
+   */
+  here?: boolean[]
   /** When anything last happened in it (ms). */
   active: number
+}
+
+/** A room's checkpoint, as its file's second line holds it. */
+interface CheckpointLine {
+  checkpoint: TableCheckpoint
+}
+
+/** A room file's second line as a checkpoint, if it is one (an entry has no `checkpoint`). */
+function checkpointOf(line: unknown): TableCheckpoint | undefined {
+  if (typeof line !== 'object' || line === null || !('checkpoint' in line)) return undefined
+  const c = (line as CheckpointLine).checkpoint as Partial<TableCheckpoint> | null
+  if (typeof c !== 'object' || c === null) throw new Error('a checkpoint that won’t read')
+  if (typeof c.seq !== 'number' || !Number.isInteger(c.seq) || c.seq < 0) {
+    throw new Error('a checkpoint that won’t read')
+  }
+  if (typeof c.fp !== 'string') throw new Error('a checkpoint that won’t read')
+  return { seq: c.seq, state: c.state, fp: c.fp }
 }
 
 const ROLE_SET = new Set(['owner', 'moderator', 'author', 'member'])
@@ -215,11 +280,13 @@ export function readServerFile(value: unknown): ServerFile | undefined {
   const members: StoredMember[] = []
   for (const m of v.members as Record<string, unknown>[]) {
     if (typeof m !== 'object' || m === null) return undefined
-    const { id, name, role, secret, joined, invite, banned } = m
+    const { id, name, role, secret, joined, invite, banned, left, lost, idle } = m
     if (typeof id !== 'string' || typeof name !== 'string' || typeof secret !== 'string') {
       return undefined
     }
     if (!ROLE_SET.has(role as string) || typeof joined !== 'number') return undefined
+    /** A count of goings kept, or none (a file from before). */
+    const count = (n: unknown) => (typeof n === 'number' && Number.isInteger(n) && n > 0 ? n : 0)
     members.push({
       id,
       name,
@@ -228,6 +295,9 @@ export function readServerFile(value: unknown): ServerFile | undefined {
       joined,
       ...(typeof invite === 'string' ? { invite } : {}),
       ...(banned === true ? { banned: true as const } : {}),
+      ...(count(left) > 0 ? { left: count(left) } : {}),
+      ...(count(lost) > 0 ? { lost: count(lost) } : {}),
+      ...(count(idle) > 0 ? { idle: count(idle) } : {}),
     })
   }
   const invites: StoredInvite[] = []

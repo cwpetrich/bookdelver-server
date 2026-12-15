@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { crc32, crcHex, toBase64Url, utf8Encode } from './shared/codec.ts'
-import { LOCKSTEP_PROTOCOL } from './shared/relay-wire.ts'
+import { LOCKSTEP_PROTOCOL, TABLE_WAITS } from './shared/relay-wire.ts'
 import { type FromServer, decodeInvite, readFromServer } from './shared/session-wire.ts'
 import { LIMITS, type RunningServer, startServer } from './server.ts'
 
@@ -16,8 +16,10 @@ import { LIMITS, type RunningServer, startServer } from './server.ts'
  * refusals), a table gathered, opened and played by the protocol's messages
  * alone (its payloads opaque, as the server carries them), a reconnect
  * replayed, a seat kept for its person, a restart, a room closed when idle,
- * the caps and the WebSocket layer. It needs nothing of the game: it runs
- * where the server is published as well as in the Bookdelver repository.
+ * the caps and the WebSocket layer; and lockstep 3's (a seat's going, the
+ * lead phone's checkpoint, entries past 5,000, marks, the members' goings).
+ * It needs nothing of the game: it runs where the server is published as
+ * well as in the Bookdelver repository.
  */
 
 const BUILD = '0.1.0+conformance'
@@ -362,6 +364,222 @@ describe('a table, by the protocol alone', () => {
     for (let i = 0; i < 30; i++) kiku.send({ ...env(room), t: 'propose', input: { i } })
     await kiku.next(typed('refuse', (m) => m.reason === 'slow'))
   })
+})
+
+/** An entry's number, from an `entry` message. */
+const seqOf = (m: Record<string, unknown>) => (m.entry as { seq: number }).seq
+/** A seat's going, from an `entry` message: its kind, or none for a proposal. */
+const goneOf = (m: Record<string, unknown>) => (m.entry as { gone?: string }).gone
+
+describe('lockstep 3, by the protocol alone', () => {
+  it('writes a seat’s going: `left` at a bye, `lost` once the wait has passed, none for a phone back in time, none in a lobby', async () => {
+    // The server's clock, moved by hand from now (a member's joining time reads as a date).
+    let clock = Date.now()
+    const { s, data } = await server(undefined, () => clock)
+    const { room, sam, kiku } = await gathered(s)
+    // In the lobby: Ana sits, then leaves. Nothing is written, nor once any wait is over.
+    const ana = await hello(s.port, 3, { invite: inviteOf(s.invite()), name: 'Ana' })
+    await ana.session('server')
+    ana.send({ ...env(room), t: 'sit', name: 'Ana' })
+    const players = (n: number) =>
+      typed('lobby', (m) => (m.lobby as { players: string[] }).players.length === n)
+    const sat = await sam.next(players(3))
+    ana.send({ ...env(room), t: 'bye' })
+    await sam.next(players(2), sam.got.indexOf(sat) + 1)
+    clock += TABLE_WAITS.lost * 3
+    s.goings()
+    sam.send({ ...env(room), t: 'open', setup: SETUP })
+    expect(await kiku.next(typed('welcome'))).toMatchObject({ player: 1, log: [] })
+    await sam.next(typed('welcome'))
+    // Kiku's line closes, and a phone of hers is back within the wait: nothing is written.
+    kiku.ws.close()
+    await sam.next(typed('presence', (m) => (m.present as boolean[])[1] === false))
+    clock += TABLE_WAITS.lost - 5_000
+    const kiku2 = await hello(s.port, 2)
+    await kiku2.session('server')
+    kiku2.send({ ...env(room), t: 'join', player: 1, have: 0 })
+    await kiku2.next(typed('welcome'))
+    clock += TABLE_WAITS.lost * 3
+    s.goings()
+    sam.send({ ...env(room), t: 'propose', input: { kind: 'one' } })
+    // The first entry anyone gets is Sam's: no going came before it.
+    expect(await kiku2.next(typed('entry'))).toMatchObject({
+      entry: { seq: 0, from: 0, input: { kind: 'one' } },
+    })
+    // Her line closes for good: `lost`, once the wait is over and not a moment before.
+    let from = sam.got.length
+    kiku2.ws.close()
+    await sam.next(
+      typed('presence', (m) => (m.present as boolean[])[1] === false),
+      from,
+    )
+    clock += TABLE_WAITS.lost - 1
+    s.goings()
+    sam.send({ ...env(room), t: 'propose', input: { kind: 'two' } })
+    from = sam.got.length
+    expect(await sam.next(typed('entry', (m) => seqOf(m) === 1))).toMatchObject({
+      entry: { from: 0, input: { kind: 'two' } },
+    })
+    clock += 1
+    s.goings()
+    expect(await sam.next(typed('entry', (m) => seqOf(m) === 2))).toMatchObject({
+      entry: { seq: 2, from: 1, gone: 'lost' },
+    })
+    // Back, then leaving by a bye: `left`, at once.
+    const kiku3 = await hello(s.port, 2)
+    await kiku3.session('server')
+    kiku3.send({ ...env(room), t: 'join', player: 1, have: 3 })
+    await kiku3.next(typed('welcome'))
+    kiku3.send({ ...env(room), t: 'bye' })
+    expect(await sam.next(typed('entry', (m) => seqOf(m) === 3))).toMatchObject({
+      entry: { seq: 3, from: 1, gone: 'left' },
+    })
+    // Every going is in the room's file in its place, and who was here kept with its start.
+    const lines = readFileSync(join(data, 'rooms', `${room}.jsonl`), 'utf8')
+      .split('\n')
+      .filter((l) => l !== '')
+      .map((l) => JSON.parse(l) as Record<string, unknown>)
+    expect(lines.slice(1).map((e) => e.gone ?? e.input)).toEqual([
+      { kind: 'one' },
+      { kind: 'two' },
+      'lost',
+      'left',
+    ])
+    expect(lines[0]).toMatchObject({ here: [true, false] })
+    // Counted for each member: Kiku went twice, once each way; nobody else.
+    from = sam.got.length
+    sam.send({ sv: 1, t: 'members' })
+    const list = (await sam.session('members', from)).list
+    expect(list.map((m) => [m.name, m.left, m.lost, m.idle])).toEqual([
+      ['Sam', 0, 0, 0],
+      ['Kiku', 1, 1, 0],
+      ['Ana', 0, 0, 0],
+    ])
+  })
+
+  it('passes a mark to the other phones, takes `idle` from the lead alone, and counts no going a kick makes', async () => {
+    let clock = Date.now()
+    const { s } = await server(undefined, () => clock)
+    const { room, sam, kiku } = await gathered(s)
+    const kikuId = (await kiku.session('server')).you.id
+    sam.send({ ...env(room), t: 'open', setup: SETUP })
+    await kiku.next(typed('welcome'))
+    await sam.next(typed('welcome'))
+    // A mark, to the others: never numbered, never back to its sender.
+    kiku.send({ ...env(room), t: 'point', at: { floor: 2, cell: 341 } })
+    expect(await sam.next(typed('point'))).toMatchObject({
+      player: 1,
+      at: { floor: 2, cell: 341 },
+    })
+    // `idle` from a phone not the lead: nothing; from the lead's: a going, Kiku's.
+    kiku.send({ ...env(room), t: 'idle', player: 0 })
+    sam.send({ ...env(room), t: 'idle', player: 1 })
+    expect(await kiku.next(typed('entry'))).toMatchObject({
+      entry: { seq: 0, from: 1, gone: 'idle' },
+    })
+    expect(kiku.got.some((m) => (m as { t?: string }).t === 'point')).toBe(false)
+    // Kicked: let go as a line closed, `lost` once the wait is over, and not counted hers.
+    sam.send({ sv: 1, t: 'kick', member: kikuId, room })
+    await kiku.next(typed('refuse', (m) => m.reason === 'kicked'))
+    await sam.next(typed('presence', (m) => (m.present as boolean[])[1] === false))
+    clock += TABLE_WAITS.lost
+    s.goings()
+    expect(await sam.next(typed('entry', (m) => goneOf(m) === 'lost'))).toMatchObject({
+      entry: { seq: 1, from: 1, gone: 'lost' },
+    })
+    const from = sam.got.length
+    sam.send({ sv: 1, t: 'members' })
+    const list = (await sam.session('members', from)).list
+    expect(list.find((m) => m.id === kikuId)).toMatchObject({ left: 0, lost: 0, idle: 1 })
+  })
+
+  it('keeps the lead’s checkpoint unread, lets go of the log before it, welcomes a late phone from it, and keeps it over a restart', async () => {
+    const { s, data } = await server()
+    const { room, sam, kiku } = await gathered(s)
+    sam.send({ ...env(room), t: 'open', setup: SETUP })
+    await kiku.next(typed('welcome'))
+    for (let n = 0; n < 6; n++) sam.send({ ...env(room), t: 'propose', input: { n } })
+    await kiku.next(typed('entry', (m) => seqOf(m) === 5))
+    const fp = '0123abcd'
+    const state = { bookmark: 'bdbm14.nothing-a-server-reads', deep: [1, [2, [3]]] }
+    // From a phone not the lead's (Sam's is here): nothing kept. From Sam's: kept.
+    kiku.send({ ...env(room), t: 'checkpoint', seq: 4, state: 'not the lead', fp })
+    sam.send({ ...env(room), t: 'checkpoint', seq: 3, state, fp })
+    sam.send({ ...env(room), t: 'propose', input: { n: 6 } })
+    await kiku.next(typed('entry', (m) => seqOf(m) === 6))
+    const file = () =>
+      readFileSync(join(data, 'rooms', `${room}.jsonl`), 'utf8')
+        .split('\n')
+        .filter((l) => l !== '')
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+    // The file: its start, the checkpoint as it came, and the entries since.
+    expect(file().slice(1)).toEqual([
+      { checkpoint: { seq: 3, state, fp } },
+      { seq: 4, from: 0, input: { n: 4 } },
+      { seq: 5, from: 0, input: { n: 5 } },
+      { seq: 6, from: 0, input: { n: 6 } },
+    ])
+    // Kiku, late on a new phone holding nothing: from the checkpoint, with it.
+    const late = await hello(s.port, 2)
+    await late.session('server')
+    late.send({ ...env(room), t: 'join', player: 1, have: 0 })
+    const welcome = await late.next(typed('welcome'))
+    expect(welcome).toMatchObject({
+      player: 1,
+      setup: SETUP,
+      from: 4,
+      checkpoint: { seq: 3, state, fp },
+    })
+    expect((welcome.log as { seq: number }[]).map((e) => e.seq)).toEqual([4, 5, 6])
+    // Holding entries past it: from what it holds, no checkpoint.
+    let from = late.got.length
+    late.send({ ...env(room), t: 'join', player: 1, have: 6 })
+    const goesOn = await late.next(typed('welcome'), from)
+    expect(goesOn).toMatchObject({ from: 6, log: [{ seq: 6 }] })
+    expect(goesOn).not.toHaveProperty('checkpoint')
+    // Asking for entries let go: the checkpoint again.
+    from = late.got.length
+    late.send({ ...env(room), t: 'want', from: 0 })
+    expect(await late.next(typed('sync'), from)).toMatchObject({
+      from: 4,
+      checkpoint: { seq: 3, state, fp },
+    })
+    // Over a restart: the checkpoint and the entries since, and the numbers running on.
+    await s.close()
+    servers.splice(servers.indexOf(s), 1)
+    const { s: again } = await server(data)
+    const k = await hello(again.port, 2)
+    await k.session('server')
+    k.send({ ...env(room), t: 'join', player: 1, have: 0 })
+    const back = await k.next(typed('welcome'))
+    expect(back).toMatchObject({ from: 4, checkpoint: { seq: 3, state, fp } })
+    expect((back.log as { seq: number }[]).map((e) => e.seq)).toEqual([4, 5, 6])
+    k.send({ ...env(room), t: 'propose', input: { n: 7 } })
+    expect(await k.next(typed('entry'))).toMatchObject({ entry: { seq: 7, from: 1 } })
+  })
+
+  it(
+    'numbers entries past 5,000, and counts `full` from the checkpoint',
+    { timeout: 60_000 },
+    async () => {
+      // A clock that stands still: no going falls due meanwhile.
+      const { s } = await server(undefined, () => 1_000_000)
+      const { room, sam, kiku } = await gathered(s)
+      sam.send({ ...env(room), t: 'open', setup: SETUP })
+      await kiku.next(typed('welcome'))
+      // Sam's phone alone at the table: half the messages.
+      kiku.ws.close()
+      await sam.next(typed('presence', (m) => (m.present as boolean[])[1] === false))
+      for (let n = 0; n < 5_000; n++) sam.send({ ...env(room), t: 'propose', input: { n } })
+      sam.send({ ...env(room), t: 'propose', input: { n: 'one too many' } })
+      await sam.next(typed('refuse', (m) => m.reason === 'full'))
+      sam.send({ ...env(room), t: 'checkpoint', seq: 4_999, state: 'kept', fp: '0123abcd' })
+      for (let n = 5_000; n < 5_010; n++) sam.send({ ...env(room), t: 'propose', input: { n } })
+      expect(await sam.next(typed('entry', (m) => seqOf(m) === 5_009))).toMatchObject({
+        entry: { from: 0, input: { n: 5_009 } },
+      })
+    },
+  )
 })
 
 describe('the host’s tools (SH2)', () => {

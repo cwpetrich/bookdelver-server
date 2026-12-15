@@ -12,30 +12,47 @@ import { Reader, Stop } from './reader.ts'
  * relay reads of a lockstep message, and nothing more. A relay, the one in
  * a host's tab or a server anyone may run, reads the message's kind, the
  * room, the build, the players and the sequence numbers. The payloads (a
- * room's setup, a proposal's input) it carries as opaque JSON values,
- * measured (size, depth) and never interpreted: every phone reads them
- * strictly (`readToPhone`, in `lockstep-wire.ts`). So a relay needs no rules
+ * room's setup, a proposal's input, a checkpoint's state, a mark's place) it
+ * carries as opaque JSON values, measured (size, depth) and never
+ * interpreted: every phone reads them strictly (`readToPhone`, in
+ * `lockstep-wire.ts`; a table's game, its state). So a relay needs no rules
  * code, and an old server never refuses a newer build's moves.
  *
  * This module imports nothing of the game: the server runs it as it is.
  */
 
-/** The lockstep protocol's version: a message of another is refused ("update the app"). */
-export const LOCKSTEP_PROTOCOL = 2
+/**
+ * The lockstep protocol's version: a message of another is refused ("update
+ * the app"). 3 since MP6e (docs/proposals/multiplayer.md, "MP6: the plan",
+ * "Lockstep 3"): a seat's going written into the log, checkpoints, pointing.
+ */
+export const LOCKSTEP_PROTOCOL = 3
 
 /** The caps on a message. */
 export const WIRE_LIMITS = {
-  /** A message's JSON, in characters: a welcome with a whole fight's log fits easily. */
+  /**
+   * A message's JSON, in characters: a welcome with a whole fight's log fits
+   * easily, and a checkpoint's state (a bookmark in the middle of a dive is
+   * tens of thousands).
+   */
   message: 1_000_000,
-  /** Entries in a room's log, and in one welcome or sync: a fight is a few hundred decisions. */
+  /**
+   * Entries a room's log holds: those since its checkpoint (lockstep 3), every
+   * one without one; and in one welcome or sync. A fight is a few hundred
+   * decisions; a dive takes a checkpoint every thousand entries at most.
+   */
   log: 5_000,
+  /** An entry's number, which runs on past a checkpoint (lockstep 3): below this. */
+  seq: 10_000_000,
+  /** A mark's place (`point`), as JSON, in characters: a mark is a few numbers. */
+  point: 200,
   /** The build's text ("0.1.0+201c9a8"). */
   build: 64,
   /** Players at a table: the seats, and a DM beside them. */
   players: 6,
   playerName: 24,
-  /** A table's seats: a party's most (`BATTLE_PARTY_MAX`, held equal by a test). */
-  seats: 3,
+  /** A table's seats: a party's most (`BATTLE_PARTY_MAX`, held equal by a test); three before 2026-11-01. */
+  seats: 4,
   /** A creature's index in a fight, and a hex's. */
   combatant: 63,
   cell: 4_095,
@@ -52,6 +69,27 @@ export const WIRE_LIMITS = {
   seatName: 40,
   /** How deep an opaque payload may nest. */
   depth: 16,
+} as const
+
+/**
+ * A table's two waits, in milliseconds (docs/proposals/multiplayer.md, "MP6:
+ * the plan", questions 1 and 2, answered by the owner on 2026-12-15).
+ */
+export const TABLE_WAITS = {
+  /**
+   * A player's phone gone without a `bye` (its line closed, or a server's
+   * heartbeat finding it silent) this long with none of theirs back: their
+   * going, `lost`, which the relay writes (`Relay.lose`). A phone back within
+   * it never left, and nothing is written.
+   */
+  lost: 20_000,
+  /**
+   * A player holding someone up this long: their going, `idle`, said by the
+   * lead phone (`Relay.lead`) and written by the relay. The phones' to time
+   * (MP6f); the game's to check, at that entry, that they held someone up
+   * (MP6c), and a going that didn't is taken as nothing.
+   */
+  idle: 120_000,
 } as const
 
 /** A room's code: six characters of the share codes' alphabet (`seed.ts`), read aloud easily. */
@@ -141,14 +179,51 @@ export const REFUSE_REASONS: readonly RefuseReason[] = [
 
 export type WireResult<T> = { ok: T } | { problems: string[] }
 
-/** A payload a relay carries and never reads: a room's setup, a proposal's input. */
+/**
+ * A payload a relay carries and never reads: a room's setup, a proposal's
+ * input, a checkpoint's state, a mark's place.
+ */
 export type Opaque = unknown
 
-/** An input in the order the relay gave it, as a relay holds it: its input unread. */
-export interface RelayEntry {
+/**
+ * How a seat went (lockstep 3; docs/proposals/mp-parties.md, sections 5 and
+ * 7): `left` after its phone's `bye`; `lost` once its line closed without
+ * one and none of its player's phones came back within `TABLE_WAITS.lost`;
+ * `idle` at the lead phone's word that its player held someone up for
+ * `TABLE_WAITS.idle`. Only a relay writes one: no proposal can.
+ */
+export type Gone = 'left' | 'lost' | 'idle'
+export const GONE: readonly Gone[] = ['left', 'lost', 'idle']
+
+/**
+ * A seat's going (lockstep 3): the relay's own word that player `from` went
+ * (`gone`), written into the log in its place in the order, so every phone
+ * takes it at the same point. A dive's phone turns it into its band's `away`
+ * (MP6f); a scenario's takes it as nothing (verdict `gone`).
+ */
+export interface GoingEntry {
   seq: number
   from: number
-  input: Opaque
+  gone: Gone
+}
+
+/**
+ * An entry in the order the relay gave it, as a relay holds it: a phone's
+ * proposal, its input unread, or a seat's going.
+ */
+export type RelayEntry = { seq: number; from: number; input: Opaque } | GoingEntry
+
+/**
+ * A table's checkpoint (lockstep 3): its game after entry `seq` (a dive's as a
+ * bookmark, MP6c), from the lead phone, with that phone's print after it
+ * (`fp`). The relay keeps the latest, unread (measured, as a setup is), and
+ * lets go of every entry up to it; a phone that can't go on from what it
+ * holds starts from it.
+ */
+export interface TableCheckpoint {
+  seq: number
+  state: Opaque
+  fp: string
 }
 
 /**
@@ -167,6 +242,9 @@ export type RelayIn = Envelope &
     | { t: 'print'; seq: number; fp: string }
     | { t: 'want'; from: number }
     | { t: 'bye' }
+    | { t: 'checkpoint'; seq: number; state: Opaque; fp: string }
+    | { t: 'point'; at: Opaque }
+    | { t: 'idle'; player: number }
   )
 
 /** A message from a relay, its payloads as they came. A phone reads it strictly (`readToPhone`). */
@@ -180,13 +258,21 @@ export type RelayOut = Envelope &
         from: number
         log: RelayEntry[]
         present: boolean[]
+        checkpoint?: TableCheckpoint
       }
-    | { t: 'sync'; setup: Opaque; from: number; log: RelayEntry[] }
+    | { t: 'sync'; setup: Opaque; from: number; log: RelayEntry[]; checkpoint?: TableCheckpoint }
     | { t: 'entry'; entry: RelayEntry }
     | { t: 'print'; player: number; seq: number; fp: string }
+    | { t: 'point'; player: number; at: Opaque }
     | { t: 'presence'; present: boolean[] }
     | { t: 'refuse'; reason: RefuseReason; want: string }
   )
+
+/** An entry's number (`seq`): any below `WIRE_LIMITS.seq`. */
+export const ENTRY_NUMBER = { min: 0, max: WIRE_LIMITS.seq - 1 } as const
+
+/** A count of entries (`have`, `from`): up to `WIRE_LIMITS.seq`. */
+export const ENTRY_COUNT = { min: 0, max: WIRE_LIMITS.seq } as const
 
 /** A reader with the envelope's own reads. */
 export class EnvelopeReader extends Reader {
@@ -334,6 +420,41 @@ export function readPresent(
   return out
 }
 
+/**
+ * A checkpoint from untrusted data (lockstep 3): its entry's number and print
+ * read, its state carried unread (`opaque`), for its game to read strictly.
+ */
+export function readCheckpoint(
+  r: EnvelopeReader,
+  value: unknown,
+  where: string,
+): TableCheckpoint | undefined {
+  const o = r.shape(value, where, ['seq', 'state', 'fp'])
+  if (o === undefined) return undefined
+  const seq = r.whole(r.field(o, 'seq'), `${where}.seq`, ENTRY_NUMBER)
+  const fp = r.print(r.field(o, 'fp'), `${where}.fp`)
+  const state = r.opaque(r.field(o, 'state'), `${where}.state`)
+  return seq === undefined || fp === undefined || r.problems.length > 0
+    ? undefined
+    : { seq, state, fp }
+}
+
+/**
+ * A mark's place from untrusted data (`point`, lockstep 3): any JSON value, as
+ * `opaque` reads one, its text at most `WIRE_LIMITS.point` characters. What it
+ * marks is the game's to read (MP7 draws it): no rule ever does.
+ */
+export function readMark(r: EnvelopeReader, value: unknown, where: string): Opaque {
+  const at = r.opaque(value, where)
+  if (r.problems.length > 0) return undefined
+  const text = JSON.stringify(at)
+  if (text === undefined || text.length > WIRE_LIMITS.point) {
+    r.problem(where, `should be JSON of at most ${WIRE_LIMITS.point} characters`)
+    return undefined
+  }
+  return at
+}
+
 /** The envelope's `v`, `build` and `room`, and the message's type among `types`. */
 export function readEnvelope<T extends string>(
   r: EnvelopeReader,
@@ -394,6 +515,9 @@ export function readRelayIn(value: unknown): WireResult<RelayIn> {
         'print',
         'want',
         'bye',
+        'checkpoint',
+        'point',
+        'idle',
       ] as const)
       if (e === undefined) return undefined
       const { o, env, t } = e
@@ -413,6 +537,29 @@ export function readRelayIn(value: unknown): WireResult<RelayIn> {
           const seat = r.whole(r.field(o, 'seat'), 'seat', { min: 0, max: WIRE_LIMITS.seats - 1 })
           const take = r.bool(r.field(o, 'take'), 'take')
           return seat === undefined || take === undefined ? undefined : { ...env, t, seat, take }
+        }
+        case 'checkpoint': {
+          if (r.shape(o, '', [...ENVELOPE, 'seq', 'state', 'fp']) === undefined) return undefined
+          const seq = r.whole(r.field(o, 'seq'), 'seq', ENTRY_NUMBER)
+          const fp = r.print(r.field(o, 'fp'), 'fp')
+          // The state carried unread, measured as a setup is: its game reads it.
+          const state = r.opaque(r.field(o, 'state'), 'state')
+          return seq === undefined || fp === undefined || r.problems.length > 0
+            ? undefined
+            : { ...env, t, seq, state, fp }
+        }
+        case 'point': {
+          if (r.shape(o, '', [...ENVELOPE, 'at']) === undefined) return undefined
+          const at = readMark(r, r.field(o, 'at'), 'at')
+          return r.problems.length > 0 ? undefined : { ...env, t, at }
+        }
+        case 'idle': {
+          if (r.shape(o, '', [...ENVELOPE, 'player']) === undefined) return undefined
+          const player = r.whole(r.field(o, 'player'), 'player', {
+            min: 0,
+            max: WIRE_LIMITS.players - 1,
+          })
+          return player === undefined ? undefined : { ...env, t, player }
         }
         case 'open': {
           if (r.shape(o, '', [...ENVELOPE, 'setup']) === undefined) return undefined
@@ -451,7 +598,7 @@ export function readRelayIn(value: unknown): WireResult<RelayIn> {
             min: 0,
             max: WIRE_LIMITS.players - 1,
           })
-          const have = r.whole(r.field(o, 'have'), 'have', { min: 0, max: WIRE_LIMITS.log })
+          const have = r.whole(r.field(o, 'have'), 'have', ENTRY_COUNT)
           return player === undefined || have === undefined
             ? undefined
             : { ...env, t, player, have }
@@ -463,13 +610,13 @@ export function readRelayIn(value: unknown): WireResult<RelayIn> {
         }
         case 'print': {
           if (r.shape(o, '', [...ENVELOPE, 'seq', 'fp']) === undefined) return undefined
-          const seq = r.whole(r.field(o, 'seq'), 'seq', { min: 0, max: WIRE_LIMITS.log - 1 })
+          const seq = r.whole(r.field(o, 'seq'), 'seq', ENTRY_NUMBER)
           const fp = r.print(r.field(o, 'fp'), 'fp')
           return seq === undefined || fp === undefined ? undefined : { ...env, t, seq, fp }
         }
         case 'want': {
           if (r.shape(o, '', [...ENVELOPE, 'from']) === undefined) return undefined
-          const from = r.whole(r.field(o, 'from'), 'from', { min: 0, max: WIRE_LIMITS.log })
+          const from = r.whole(r.field(o, 'from'), 'from', ENTRY_COUNT)
           return from === undefined ? undefined : { ...env, t, from }
         }
         case 'bye':

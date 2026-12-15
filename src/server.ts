@@ -3,8 +3,10 @@ import { createServer as createHttps } from 'node:https'
 import type { AddressInfo } from 'node:net'
 import { Relay, type Send } from './shared/relay.ts'
 import {
+  type GoingEntry,
   LOCKSTEP_PROTOCOL,
   type RefuseReason,
+  type TableCheckpoint,
   WIRE_LIMITS,
   isRoomCode,
   wireText,
@@ -50,8 +52,11 @@ import { LIBRARY_LIMITS, type LibraryKind, readCodeListing } from './shared/libr
  * hands out room codes, lists its tables, keeps each open room's log on disk,
  * closes a room after a day idle, and holds rate limits.
  *
- * Tables only, in SH1: no library (SH3), no host's tools beyond the owner
- * invite and the `invite` command (SH2).
+ * Since lockstep 3 (docs/proposals/multiplayer.md, "MP6: the plan", MP6e) it
+ * is also the clock its relays' goings wait on (a line closed without a
+ * `bye`, written `lost` once `TABLE_WAITS.lost` has passed with no phone of
+ * theirs back: checked every second), keeps each room's latest checkpoint
+ * with the entries since, and counts each member's goings across its tables.
  */
 
 export interface ServerOptions {
@@ -89,6 +94,8 @@ export interface RunningServer {
   closeRoom(room: string): void
   /** Rooms idle past the limit closed now (the server does it every minute). */
   sweep(): void
+  /** Each room's goings due by the server's clock written now (the server does it every second). */
+  goings(): void
   close(): Promise<void>
 }
 
@@ -165,17 +172,23 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
   })
 
   const rooms = new Map<string, Room>()
-  for (const { start, log } of folder.keptRooms()) {
-    const owners = start.owners.map((o) => o ?? undefined)
+  for (const { start, checkpoint, log } of folder.keptRooms()) {
+    // Opened again as it was kept: each player whose phone was here as the server stopped has
+    // their going waited on from now, as a line closed without a `bye` (lockstep 3).
     const relay = Relay.resume(
       start.room,
-      start.build,
-      { ...(start.setup as object), players: start.players, host: start.host },
-      log,
-      owners,
+      {
+        build: start.build,
+        setup: start.setup,
+        players: start.players,
+        host: start.host,
+        log,
+        owners: start.owners.map((o) => o ?? undefined),
+        ...(checkpoint === undefined ? {} : { checkpoint }),
+        ...(start.here === undefined ? {} : { here: start.here }),
+      },
+      now(),
     )
-    // The setup as it was sent, not with the fields above laid over it.
-    relay.setup = start.setup
     rooms.set(start.room, {
       relay,
       title: start.title,
@@ -241,6 +254,9 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
   const url = opts.url ?? `ws://localhost:${port}`
   const sweeper = setInterval(() => sweep(), 60_000)
   sweeper.unref()
+  // Goings due (a line closed without a `bye` and the wait over), written within a second.
+  const loser = setInterval(() => goings(), 1_000)
+  loser.unref()
   // A ping every half minute; a connection that didn't answer the last one is gone.
   const heartbeat = setInterval(() => {
     for (const conn of conns.values()) {
@@ -474,7 +490,8 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         for (const c of conns.values()) {
           if (c.member?.id !== t.id || !c.rooms.has(m.room)) continue
           c.rooms.delete(m.room)
-          deliver(room.relay.leave(c.id))
+          // Let go as a line closed: their going, `lost`, once the wait is over (not counted theirs).
+          deliver(room.relay.leave(c.id, now()))
           refuseTable(c, m.room, room.relay.build ?? '-', 'kicked')
         }
         say(`${me.name} kicked ${t.name} from table ${m.room}`)
@@ -710,6 +727,9 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         role: x.role,
         joined: x.joined,
         banned: x.banned === true,
+        left: x.left ?? 0,
+        lost: x.lost ?? 0,
+        idle: x.idle ?? 0,
       }))
     sendSession(conn, { sv: SERVER_PROTOCOL, t: 'members', list })
   }
@@ -811,22 +831,61 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
     }
     conn.rooms.add(v.room)
     const relay = room.relay
-    const before = relay.log.length
+    const next = relay.next
+    const checkpoint = relay.checkpoint
     const opened = relay.setup !== undefined
     const sends = relay.receive(conn.id, value, conn.member!.id)
     room.active = t
     if (relay.lobby !== undefined) room.title = relay.lobby.title
     if (!opened && relay.setup !== undefined) {
       room.kept = true
-      folder.startRoom(v.room, startLine(v.room, room))
-    } else if (relay.log.length > before) {
-      for (const e of relay.log.slice(before)) folder.addEntry(v.room, e)
-    } else if (v.t === 'join' && room.kept) {
-      // Who holds each place, kept with the start.
-      folder.startRoom(v.room, startLine(v.room, room))
-      for (const e of relay.log) folder.addEntry(v.room, e)
-    }
+      keep(v.room, room)
+    } else written(v.room, room, next, checkpoint, v.t === 'join')
     deliver(sends)
+  }
+
+  /**
+   * What a room's relay wrote since its next entry was `next` and its
+   * checkpoint `checkpoint`, kept: the room's file written again whole when
+   * it took a checkpoint (the entries before it let go), wrote a going (whose
+   * phone is here, kept with the start) or seated a phone (`seated`: whose
+   * place is whose); else its new entries appended. Each going counted for
+   * its member.
+   */
+  function written(
+    code: string,
+    room: Room,
+    next: number,
+    checkpoint: TableCheckpoint | undefined,
+    seated: boolean,
+  ) {
+    if (!room.kept) return
+    const relay = room.relay
+    const added = relay.log.slice(Math.max(0, next - relay.base))
+    const goings = added.filter((e): e is GoingEntry => 'gone' in e)
+    for (const e of goings) count(room, e)
+    if (relay.checkpoint !== checkpoint || goings.length > 0 || seated) keep(code, room)
+    else for (const e of added) folder.addEntry(code, e)
+  }
+
+  /** A room's file written again whole: its start, its checkpoint, the entries since. */
+  function keep(code: string, room: Room) {
+    folder.writeRoom(code, startLine(code, room), room.relay.checkpoint, room.relay.log)
+  }
+
+  /**
+   * A going counted for the member whose place it was, across every table here
+   * (docs/proposals/mp-parties.md, section 7): not one the server's host made
+   * (a kick from that table, a ban).
+   */
+  function count(room: Room, e: GoingEntry) {
+    const id = room.relay.placesOwned()[e.from]
+    if (id === undefined || room.kicked.has(id)) return
+    folder.update(fresh, (f) => {
+      const m = f.members.find((x) => x.id === id)
+      if (m === undefined || m.banned === true) return
+      m[e.gone] = (m[e.gone] ?? 0) + 1
+    })
   }
 
   function startLine(code: string, room: Room) {
@@ -839,6 +898,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       players: r.players,
       host: r.host,
       owners: r.placesOwned().map((o) => o ?? null),
+      here: r.placesHeld(),
       active: room.active,
     }
   }
@@ -878,11 +938,25 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
     return out
   }
 
+  /** A connection closed (or found silent): in each room, its going waited on from now. */
   function gone(conn: Connection) {
     conns.delete(conn.id)
+    const t = now()
     for (const code of conn.rooms) {
       const room = rooms.get(code)
-      if (room !== undefined) deliver(room.relay.leave(conn.id))
+      if (room !== undefined) deliver(room.relay.leave(conn.id, t))
+    }
+  }
+
+  /** Each room's goings due now (`Relay.lose`): written, kept, counted, and sent. */
+  function goings() {
+    const t = now()
+    for (const [code, room] of rooms) {
+      const next = room.relay.next
+      const sends = room.relay.lose(t)
+      if (room.relay.next === next) continue
+      written(code, room, next, room.relay.checkpoint, false)
+      deliver(sends)
     }
   }
 
@@ -936,8 +1010,10 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
     invite,
     closeRoom,
     sweep,
+    goings,
     async close() {
       clearInterval(sweeper)
+      clearInterval(loser)
       clearInterval(heartbeat)
       for (const conn of conns.values()) conn.ws.close(1001, 'the server is stopping')
       await new Promise<void>((resolve) => wss.close(() => resolve()))

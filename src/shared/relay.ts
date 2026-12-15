@@ -6,6 +6,8 @@
 
 import {
   type Envelope,
+  type Gone,
+  type GoingEntry,
   type Lobby,
   LOCKSTEP_PROTOCOL,
   type Opaque,
@@ -13,6 +15,8 @@ import {
   type RelayEntry,
   type RelayIn,
   type RelayOut,
+  TABLE_WAITS,
+  type TableCheckpoint,
   WIRE_LIMITS,
   readRelayIn,
 } from './relay-wire.ts'
@@ -20,10 +24,11 @@ import {
 /**
  * A table's relay (docs/proposals/dm-scenarios.md, slice DM9;
  * docs/proposals/self-hosted-servers.md, section 2): rooms, order,
- * forwarding, the log. Pure: messages in, messages out, no clock and no
- * network. It runs in a host's tab (`TabRoom`) and on a server
- * (`packages/server`), the same code, and imports nothing of the game, only
- * the envelope (`relay-wire.ts`).
+ * forwarding, the log. Pure: messages in, messages out, no network, and no
+ * clock of its own: the time a going waits on is handed in (`leave`, `lose`).
+ * It runs in a host's tab (`TabRoom`) and on a server (`packages/server`),
+ * the same code, and imports nothing of the game, only the envelope
+ * (`relay-wire.ts`).
  */
 
 /** A message for one connection. */
@@ -33,13 +38,41 @@ export interface Send {
 }
 
 /**
+ * What a room keeps, to open again (`Relay.resume`): a server's room file, or
+ * a host's tab's own (`bookdelver.table.v1`).
+ */
+export interface KeptRoom {
+  /** The room's build: the host's. */
+  build: string
+  /** The setup as the host sent it, unread but for its players and host (below). */
+  setup: Opaque
+  players: readonly string[]
+  host: number
+  /** The latest checkpoint (lockstep 3), if one was taken. */
+  checkpoint?: TableCheckpoint
+  /** The entries since it, or every one without one, in order. */
+  log: readonly RelayEntry[]
+  /** Whose each player's place is (a server's members), by player (`placesOwned`). */
+  owners?: readonly (string | undefined)[]
+  /** Whose phone was here, by player (`placesHeld`): their goings timed again from the restart. */
+  here?: readonly boolean[]
+}
+
+/**
  * The relay: it opens a room for its host, admits one build (the host's),
  * gives each input its place in order (`seq`) and passes it to every phone,
- * the sender too, passes fingerprints on, keeps the whole log for phones that
- * come back, and says who is here. It never reads the fight: who may send
+ * the sender too, passes fingerprints and marks on, keeps the log for phones
+ * that come back, and says who is here. It never reads the game: who may send
  * what is every phone's to check, alike (`applyAt`). Since lockstep protocol
- * 2 it reads only the envelope (`readRelayIn`): the payloads, a setup and
- * each input, it carries unread.
+ * 2 it reads only the envelope (`readRelayIn`): the payloads, a setup, each
+ * input, a checkpoint's state and a mark, it carries unread.
+ *
+ * Since lockstep 3 (docs/proposals/multiplayer.md, "MP6: the plan") it writes
+ * a seat's going into the log itself, in its place in the order (`left` at a
+ * `bye`, `lost` once a line closed without one has stayed closed
+ * `TABLE_WAITS.lost`, `idle` at the lead phone's word), and keeps the latest
+ * checkpoint the lead phone sends, letting go of the entries up to it: an
+ * entry's number runs on, and the log holds those since.
  *
  * On a server, each connection is a member who said who they are (`hello`):
  * `receive`'s `member`. Then a player's place belongs to that person, who
@@ -55,11 +88,20 @@ export class Relay {
   /** The players by name, and the host's index, as the setup says. */
   players: string[] = []
   host = 0
+  /** The entries since the checkpoint (every one without one), in order: the first numbered `base`. */
   readonly log: RelayEntry[] = []
+  /** The latest checkpoint the lead phone sent (lockstep 3), unread: the log goes on from it. */
+  checkpoint: TableCheckpoint | undefined
   /** The connection playing each player, by player index. */
   private seats: (string | undefined)[] = []
   /** The member (a server's) each player's place belongs to, once one has taken it. */
   private owners: (string | undefined)[] = []
+  /**
+   * When each player's phone went without a `bye`, by the program's clock: their
+   * going (`lost`) is written once `TABLE_WAITS.lost` has passed with none of
+   * theirs back (`lose`). Undefined: none waited on.
+   */
+  private goneAt: (number | undefined)[] = []
   /**
    * The table being gathered before it opens (SH0's lobby), and who sat, by
    * connection, in the order they sat: the host first. Both gone once the
@@ -77,32 +119,52 @@ export class Relay {
   }
 
   /**
-   * A room opened before, opened again with its setup and its log, nobody in
-   * it yet (SH0, the host's own drop): the host's tab back after it closed,
-   * its relay restored from what it kept. Each phone that comes back says
-   * what it holds (`join`) and gets the rest.
+   * A room opened before, opened again with what it kept, nobody in it yet:
+   * the host's tab back after it closed (SH0, the host's own drop), or a
+   * server started again on its data folder. Each phone that comes back says
+   * what it holds (`join`) and gets the rest. `now`, the program's clock: each
+   * player whose phone was here as it stopped (`kept.here`) has their going
+   * waited on from then, as a line closed without a `bye`; left out, none is.
    */
-  static resume(
-    room: string,
-    build: string,
-    setup: { players: readonly string[]; host: number },
-    log: readonly RelayEntry[],
-    owners: readonly (string | undefined)[] = [],
-  ): Relay {
+  static resume(room: string, kept: KeptRoom, now?: number): Relay {
     const relay = new Relay(room)
-    relay.build = build
-    relay.setup = setup
-    relay.players = [...setup.players]
-    relay.host = setup.host
-    relay.log.push(...log.map((e, seq) => ({ ...e, seq })))
-    relay.seats = setup.players.map(() => undefined)
-    relay.owners = setup.players.map((_, p) => owners[p])
+    relay.build = kept.build
+    relay.setup = kept.setup
+    relay.players = [...kept.players]
+    relay.host = kept.host
+    relay.checkpoint = kept.checkpoint
+    const base = relay.base
+    relay.log.push(...kept.log.map((e, i) => ({ ...e, seq: base + i })))
+    relay.seats = kept.players.map(() => undefined)
+    relay.owners = kept.players.map((_, p) => kept.owners?.[p])
+    relay.goneAt = kept.players.map((_, p) =>
+      now !== undefined && kept.here?.[p] === true ? now : undefined,
+    )
     return relay
+  }
+
+  /** The first entry's number the log holds: the one after the checkpoint, or 0. */
+  get base(): number {
+    return this.checkpoint === undefined ? 0 : this.checkpoint.seq + 1
+  }
+
+  /** The next entry's number. */
+  get next(): number {
+    return this.base + this.log.length
   }
 
   /** Whose each player's place is (a server's members), by player: to keep across a restart. */
   placesOwned(): (string | undefined)[] {
     return this.players.map((_, p) => this.owners[p])
+  }
+
+  /**
+   * Whose phone each player's place has, or had until lately (gone without a
+   * `bye`, their going still waited on), by player: what a server keeps across
+   * a restart (`KeptRoom.here`), each such player's going waited on again then.
+   */
+  placesHeld(): boolean[] {
+    return this.players.map((_, p) => this.seats[p] !== undefined || this.goneAt[p] !== undefined)
   }
 
   private envelope(): Envelope {
@@ -127,12 +189,29 @@ export class Relay {
     return this.players.map((_, p) => this.seats[p] !== undefined)
   }
 
+  /**
+   * The lead phone's player (lockstep 3): the host's while the host has a phone
+   * here, else the lowest player's who has one; undefined with nobody here. A
+   * checkpoint and an `idle` are taken from it alone.
+   */
+  lead(): number | undefined {
+    const present = this.present()
+    if (present[this.host] === true) return this.host
+    const p = present.indexOf(true)
+    return p < 0 ? undefined : p
+  }
+
   private toAll(message: RelayOut): Send[] {
     return this.seats.flatMap((conn) => (conn === undefined ? [] : [{ to: conn, message }]))
   }
 
   private presence(): Send[] {
     return this.toAll({ ...this.envelope(), t: 'presence', present: this.present() })
+  }
+
+  /** Whether the log takes no more: its most since the checkpoint, or its last number. */
+  private full(): boolean {
+    return this.log.length >= WIRE_LIMITS.log || this.next >= WIRE_LIMITS.seq
   }
 
   /** The player connection `conn` plays, if it's joined. */
@@ -172,6 +251,7 @@ export class Relay {
         this.host = m.host
         this.seats = [...this.sitters]
         this.owners = [...this.sitterOwners]
+        this.goneAt = m.players.map(() => undefined)
         this.lobby = undefined
         this.sitters = []
         this.sitterOwners = []
@@ -183,6 +263,7 @@ export class Relay {
       this.host = m.host
       this.seats = m.players.map((_, p) => (p === m.host ? conn : undefined))
       this.owners = m.players.map((_, p) => (p === m.host ? member : undefined))
+      this.goneAt = m.players.map(() => undefined)
       return [this.welcome(conn, m.host, 0), ...this.presence()]
     }
     if (m.t === 'bye' && this.setup === undefined && this.sitters.includes(conn)) {
@@ -202,11 +283,10 @@ export class Relay {
       // A connection takes one player's place: any other it held is let go.
       this.seats = this.seats.map((c) => (c === conn ? undefined : c))
       this.seats[m.player] = conn
+      // A phone of theirs back: nothing is written of the one that went.
+      this.goneAt[m.player] = undefined
       if (member !== undefined) this.owners[m.player] = member
-      return [
-        this.welcome(conn, m.player, m.have <= this.log.length ? m.have : 0),
-        ...this.presence(),
-      ]
+      return [this.welcome(conn, m.player, m.have), ...this.presence()]
     }
     const player = this.playerOf(conn)
     if (player === undefined) {
@@ -215,8 +295,8 @@ export class Relay {
     }
     switch (m.t) {
       case 'propose': {
-        if (this.log.length >= WIRE_LIMITS.log) return this.refuse(conn, 'full')
-        const entry: RelayEntry = { seq: this.log.length, from: player, input: m.input }
+        if (this.full()) return this.refuse(conn, 'full')
+        const entry: RelayEntry = { seq: this.next, from: player, input: m.input }
         this.log.push(entry)
         return this.toAll({ ...this.envelope(), t: 'entry', entry })
       }
@@ -224,7 +304,15 @@ export class Relay {
         return this.toAll({ ...this.envelope(), t: 'print', player, seq: m.seq, fp: m.fp }).filter(
           (s) => s.to !== conn,
         )
-      case 'want':
+      case 'point':
+        // A mark: to every other phone, never kept or numbered (it changes nothing a rule reads).
+        return this.toAll({ ...this.envelope(), t: 'point', player, at: m.at }).filter(
+          (s) => s.to !== conn,
+        )
+      case 'want': {
+        // From where it asks, if the relay still has what follows; else from the checkpoint, with it.
+        const from = Math.min(Math.max(m.from, this.base), this.next)
+        const kept = m.from < this.base ? this.checkpoint : undefined
         return [
           {
             to: conn,
@@ -232,13 +320,44 @@ export class Relay {
               ...this.envelope(),
               t: 'sync',
               setup: this.setup,
-              from: Math.min(m.from, this.log.length),
-              log: this.log.slice(Math.min(m.from, this.log.length)),
+              from,
+              log: this.log.slice(from - this.base),
+              ...(kept === undefined ? {} : { checkpoint: kept }),
             },
           },
         ]
+      }
+      case 'checkpoint': {
+        if (player !== this.lead()) {
+          this.note(conn, 'a checkpoint from a phone not the lead')
+          return []
+        }
+        if (m.seq < this.base || m.seq >= this.next) {
+          this.note(conn, `a checkpoint after entry ${m.seq}, which the log doesn't hold`)
+          return []
+        }
+        // Kept unread; every entry up to it let go. Numbers run on.
+        this.log.splice(0, m.seq + 1 - this.base)
+        this.checkpoint = { seq: m.seq, state: m.state, fp: m.fp }
+        return []
+      }
+      case 'idle': {
+        // The lead phone's word that a player held someone up too long: the game checks it (MP6c).
+        if (player !== this.lead()) {
+          this.note(conn, 'idle from a phone not the lead')
+          return []
+        }
+        if (this.seats[m.player] === undefined) {
+          this.note(conn, `idle for player ${m.player}, who has no phone here`)
+          return []
+        }
+        return this.going(m.player, 'idle')
+      }
       case 'bye':
-        return this.leave(conn)
+        // Leaving: the place free, and the player's going written at once.
+        this.seats[player] = undefined
+        this.goneAt[player] = undefined
+        return [...this.going(player, 'left'), ...this.presence()]
     }
   }
 
@@ -309,8 +428,15 @@ export class Relay {
     }))
   }
 
-  /** Connection `conn` is gone: its player's place is free, and everyone is told. */
-  leave(conn: string): Send[] {
+  /**
+   * Connection `conn` is gone without a `bye` (its line closed, or a server
+   * let it go): its player's place is free, and everyone is told. `now`, by
+   * the program's clock: from then the relay waits `TABLE_WAITS.lost` for a
+   * phone of theirs back before it writes their going (`lose`); left out, it
+   * waits on none (a host's tab closing, its relay going with it). Before the
+   * room opens, a sitter's place in the lobby goes, and nothing is written.
+   */
+  leave(conn: string, now?: number): Send[] {
     if (this.setup === undefined && this.lobby !== undefined) {
       const p = this.sitters.indexOf(conn)
       if (p < 0) return []
@@ -332,12 +458,52 @@ export class Relay {
       }
       return this.toSitters()
     }
-    if (this.playerOf(conn) === undefined) return []
-    this.seats = this.seats.map((c) => (c === conn ? undefined : c))
+    const p = this.playerOf(conn)
+    if (p === undefined) return []
+    this.seats[p] = undefined
+    this.goneAt[p] = now
     return this.presence()
   }
 
-  private welcome(conn: string, player: number, from: number): Send {
+  /**
+   * The goings due by `now`, by the program's clock (a server's timer, a host
+   * tab's frame), written: each player whose phone went without a `bye`
+   * `TABLE_WAITS.lost` ago or more, none of theirs back since (`lost`), in
+   * player order. What to send.
+   */
+  lose(now: number): Send[] {
+    const out: Send[] = []
+    for (let p = 0; p < this.goneAt.length; p++) {
+      const at = this.goneAt[p]
+      if (at === undefined || now - at < TABLE_WAITS.lost) continue
+      this.goneAt[p] = undefined
+      out.push(...this.going(p, 'lost'))
+    }
+    return out
+  }
+
+  /**
+   * Player `p`'s going written into the log, in its place in the order, and
+   * sent to every phone here. None when the log is full: noted.
+   */
+  private going(p: number, gone: Gone): Send[] {
+    if (this.full()) {
+      this.note('-', `player ${p}'s going (${gone}) and the log full`)
+      return []
+    }
+    const entry: GoingEntry = { seq: this.next, from: p, gone }
+    this.log.push(entry)
+    return this.toAll({ ...this.envelope(), t: 'entry', entry })
+  }
+
+  /**
+   * A phone seated as `player`, holding `have` entries: the setup, and the log
+   * from what it holds while the relay still has what follows; else from the
+   * checkpoint, with it, or from the first entry without one.
+   */
+  private welcome(conn: string, player: number, have: number): Send {
+    const goesOn = have >= this.base && have <= this.next
+    const from = goesOn ? have : this.base
     return {
       to: conn,
       message: {
@@ -346,8 +512,9 @@ export class Relay {
         player,
         setup: this.setup,
         from,
-        log: this.log.slice(from),
+        log: this.log.slice(from - this.base),
         present: this.present(),
+        ...(goesOn || this.checkpoint === undefined ? {} : { checkpoint: this.checkpoint }),
       },
     }
   }

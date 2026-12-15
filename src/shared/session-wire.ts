@@ -37,6 +37,8 @@ export const SESSION_LIMITS = {
   /** Tables a list shows; invites, members and reports a host's list shows. */
   tables: 50,
   listed: 1_000,
+  /** A member's goings of one kind, counted (`MemberListing.left`, …). */
+  goings: 1_000_000_000,
   /** A table's title (the scenario's) and its build. */
   title: 80,
   build: 64,
@@ -95,6 +97,16 @@ export interface MemberListing extends Member {
   joined: number
   /** Banned: their secret no longer works here, and their invites are revoked. */
   banned: boolean
+  /**
+   * Their goings at this server's tables, counted across them all (lockstep
+   * 3; docs/proposals/mp-parties.md, section 7), as its relays wrote them:
+   * after a `bye` (`left`), a line lost and not back in time (`lost`), and
+   * held up for others too long (`idle`). A kick or a ban isn't theirs to
+   * count. The server reads no game: a `bye` in a pause counts as one too.
+   */
+  left: number
+  lost: number
+  idle: number
 }
 
 /** An entry in a server's library (SH3), as its pages list it: its listing, never its code. */
@@ -872,7 +884,16 @@ export function readFromServer(value: unknown): SessionResult<FromServer> {
         const out: MemberListing[] = []
         for (let i = 0; i < list.length; i++) {
           const w = `list[${i}]`
-          const e = r.shape(list[i], w, ['id', 'name', 'role', 'joined', 'banned'])
+          const e = r.shape(list[i], w, [
+            'id',
+            'name',
+            'role',
+            'joined',
+            'banned',
+            'left',
+            'lost',
+            'idle',
+          ])
           if (e === undefined) return undefined
           const m = r.member(
             { id: r.field(e, 'id'), name: r.field(e, 'name'), role: r.field(e, 'role') },
@@ -880,8 +901,15 @@ export function readFromServer(value: unknown): SessionResult<FromServer> {
           )
           const joined = r.time(r.field(e, 'joined'), `${w}.joined`)
           const banned = r.bool(r.field(e, 'banned'), `${w}.banned`)
+          // Their goings at this server's tables (lockstep 3), each a count.
+          const count = (key: string) =>
+            r.whole(r.field(e, key), `${w}.${key}`, { min: 0, max: SESSION_LIMITS.goings })
+          const left = count('left')
+          const lost = count('lost')
+          const idle = count('idle')
           if (m === undefined || joined === undefined || banned === undefined) return undefined
-          out.push({ ...m, joined, banned })
+          if (left === undefined || lost === undefined || idle === undefined) return undefined
+          out.push({ ...m, joined, banned, left, lost, idle })
         }
         return { sv, t, list: out }
       }
