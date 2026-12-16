@@ -5,6 +5,7 @@ import { Relay, type Send } from './shared/relay.ts'
 import {
   type GoingEntry,
   LOCKSTEP_PROTOCOL,
+  type LobbyGame,
   type RefuseReason,
   type TableCheckpoint,
   WIRE_LIMITS,
@@ -57,6 +58,11 @@ import { LIBRARY_LIMITS, type LibraryKind, readCodeListing } from './shared/libr
  * `bye`, written `lost` once `TABLE_WAITS.lost` has passed with no phone of
  * theirs back: checked every second), keeps each room's latest checkpoint
  * with the entries since, and counts each member's goings across its tables.
+ *
+ * Since lockstep 4 ("MP7: the plan", MP7b) its relays pass each part a player
+ * brings while a table gathers to the host alone, keeping none, and it lists
+ * each table by the game its lobby named (`TableListing.game`), kept with the
+ * room as its title is.
  */
 
 export interface ServerOptions {
@@ -126,6 +132,8 @@ export const LIMITS = {
 interface Room {
   relay: Relay
   title: string
+  /** The game its lobby named (`Lobby.game`, lockstep 4): a dive's; none, a scenario's. */
+  game?: LobbyGame
   active: number
   /** Whether its start is on disk (it has opened). */
   kept: boolean
@@ -192,6 +200,8 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
     rooms.set(start.room, {
       relay,
       title: start.title,
+      // A file's start line is the server's own: a game it doesn't know is none.
+      ...(start.game === 'dive' ? { game: start.game } : {}),
       active: start.active,
       kept: true,
       kicked: new Set(),
@@ -836,7 +846,10 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
     const opened = relay.setup !== undefined
     const sends = relay.receive(conn.id, value, conn.member!.id)
     room.active = t
-    if (relay.lobby !== undefined) room.title = relay.lobby.title
+    if (relay.lobby !== undefined) {
+      room.title = relay.lobby.title
+      room.game = relay.lobby.game
+    }
     if (!opened && relay.setup !== undefined) {
       room.kept = true
       keep(v.room, room)
@@ -894,6 +907,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       room: code,
       build: r.build ?? '-',
       title: room.title,
+      ...(room.game === undefined ? {} : { game: room.game }),
       setup: r.setup,
       players: r.players,
       host: r.host,
@@ -909,10 +923,12 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       const r = room.relay
       const hostId = room.hostId ?? r.placesOwned()[r.host]
       const by = hostId === undefined ? {} : { hostId }
+      const game = room.game === undefined ? {} : { game: room.game }
       if (r.lobby !== undefined) {
         out.push({
           ...by,
           room: code,
+          ...game,
           title: room.title,
           host: r.lobby.players[0]!,
           players: r.lobby.players.length,
@@ -924,6 +940,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         out.push({
           ...by,
           room: code,
+          ...game,
           title: room.title,
           host: r.players[r.host] ?? '?',
           players: r.players.length,

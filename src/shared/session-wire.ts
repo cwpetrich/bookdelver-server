@@ -60,9 +60,21 @@ export interface Member {
   role: MemberRole
 }
 
+/**
+ * The games a server lists a table by (`TableListing.game`), beside a
+ * scenario's: as its lobby named it (`Lobby.game`, the table layer's).
+ */
+export const LISTED_GAMES = ['dive'] as const
+
 /** A table a server lists. */
 export interface TableListing {
   room: string
+  /**
+   * The game it was gathered for, as its lobby named it (`Lobby.game`, lockstep
+   * 4): `dive`, a dive's table; left out, a scenario's, or one opened without
+   * gathering. So each screen lists its own tables.
+   */
+  game?: (typeof LISTED_GAMES)[number]
   title: string
   /** The host's name. */
   host: string
@@ -735,7 +747,7 @@ export function readFromServer(value: unknown): SessionResult<FromServer> {
         for (let i = 0; i < list.length; i++) {
           const w = `list[${i}]`
           const keys = ['room', 'title', 'host', 'players', 'free', 'build', 'open']
-          const e = r.shape(list[i], w, [...keys, 'you', 'hostId'], keys)
+          const e = r.shape(list[i], w, [...keys, 'you', 'hostId', 'game'], keys)
           if (e === undefined) return undefined
           const room = r.match(r.field(e, 'room'), `${w}.room`, ROOM, 'a room code')
           const title = r.text(r.field(e, 'title'), `${w}.title`, SESSION_LIMITS.title)
@@ -763,10 +775,15 @@ export function readFromServer(value: unknown): SessionResult<FromServer> {
             r.field(e, 'hostId') === undefined
               ? undefined
               : r.match(r.field(e, 'hostId'), `${w}.hostId`, ID, 'a member’s id')
+          const game =
+            r.field(e, 'game') === undefined
+              ? undefined
+              : r.oneOf(r.field(e, 'game'), `${w}.game`, LISTED_GAMES)
           if (r.problems.length > 0) return undefined
           out.push({
             ...(hostId === undefined ? {} : { hostId }),
             room,
+            ...(game === undefined ? {} : { game }),
             title,
             host,
             players,

@@ -234,6 +234,8 @@ export interface RoomStartLine {
   room: string
   build: string
   title: string
+  /** The game its lobby named (`Lobby.game`, lockstep 4): `dive`. Left out: a scenario's, or a file from before. */
+  game?: string
   setup: unknown
   players: string[]
   host: number

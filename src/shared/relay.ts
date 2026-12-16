@@ -74,6 +74,11 @@ export interface KeptRoom {
  * checkpoint the lead phone sends, letting go of the entries up to it: an
  * entry's number runs on, and the log holds those since.
  *
+ * Since lockstep 4 ("MP7: the plan", MP7b) it passes each part a player who
+ * sat brings while the table gathers (`bring`: a dive's, their heroes and
+ * their own) to the host's connection alone (`brought`), unread, and keeps
+ * none: the host folds them into the setup it opens with.
+ *
  * On a server, each connection is a member who said who they are (`hello`):
  * `receive`'s `member`. Then a player's place belongs to that person, who
  * may come back to it on another phone and nobody else may take it. In a
@@ -233,7 +238,7 @@ export class Relay {
     }
     const m = read.ok
     if (m.room !== this.room) return this.refuse(conn, 'no-room')
-    if (m.t === 'gather' || m.t === 'sit' || m.t === 'claim') {
+    if (m.t === 'gather' || m.t === 'sit' || m.t === 'claim' || m.t === 'bring') {
       if (this.setup !== undefined) return this.refuse(conn, 'open')
       return this.gathering(conn, m, member)
     }
@@ -365,10 +370,12 @@ export class Relay {
    * The lobby's messages (SH0), before the room opens: the host gathers
    * (and changes) the table, phones sit down by name, players take seats
    * nobody plays or leave theirs. Every change goes to everyone who sat.
+   * Since lockstep 4, a player who sat brings their part (`bring`): to the
+   * host alone, and kept by nobody here.
    */
   private gathering(
     conn: string,
-    m: Extract<RelayIn, { t: 'gather' } | { t: 'sit' } | { t: 'claim' }>,
+    m: Extract<RelayIn, { t: 'gather' } | { t: 'sit' } | { t: 'claim' } | { t: 'bring' }>,
     member: string | undefined,
   ): Send[] {
     if (m.t === 'gather') {
@@ -390,6 +397,21 @@ export class Relay {
     if (m.build !== this.build) return this.refuse(conn, 'build')
     const lobby = this.lobby
     const me = this.sitters.indexOf(conn)
+    if (m.t === 'bring') {
+      // A part goes to the host's connection as it came, with the sitter's place as the lobby
+      // stands: never kept, numbered or sent anywhere else. The host's own stays on its phone.
+      if (me < 1) {
+        this.note(
+          conn,
+          me === 0
+            ? 'a part from the host, whose own stays on its phone'
+            : 'a part from a phone that hasn’t sat',
+        )
+        return []
+      }
+      const brought: RelayOut = { ...this.envelope(), t: 'brought', player: me, part: m.part }
+      return [{ to: this.sitters[0]!, message: brought }]
+    }
     if (m.t === 'sit') {
       const taken = lobby.players.some(
         (n, p) => p !== me && n.toLowerCase() === m.name.toLowerCase(),

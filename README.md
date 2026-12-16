@@ -197,7 +197,8 @@ from a phone.
 - **Each open table:** the scenario's code, the heroes' copies and every
   move; at a dive table, its latest checkpoint, the whole dive as it stood.
   As the operator, you can read all of it, including a scenario's hidden
-  monsters.
+  monsters. While a dive table gathers, each player's heroes and cards pass
+  through to its host and are never kept.
 - **Forgetting:** a member who uses **Forget this server** and asks the
   server to forget them is deleted from `server.json`.
 - **Your server, your responsibility:** you answer for what's on it and for
@@ -213,6 +214,7 @@ The program comes with no warranty (see `LICENSE`).
 | Messages from one connection   | 100 a second (more closes it)                     |
 | Moves from one connection      | 20 a second (more are refused, `slow`)            |
 | A table's log                  | 5,000 entries since its checkpoint                |
+| A player's heroes and cards    | 200,000 characters, passed to a table's host      |
 | A player's connection lost     | their going written after 20 seconds, if not back |
 | Tables at once; members        | 200; 1,000                                        |
 | A table with nothing happening | closed after 24 hours                             |

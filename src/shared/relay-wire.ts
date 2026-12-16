@@ -12,21 +12,24 @@ import { Reader, Stop } from './reader.ts'
  * relay reads of a lockstep message, and nothing more. A relay, the one in
  * a host's tab or a server anyone may run, reads the message's kind, the
  * room, the build, the players and the sequence numbers. The payloads (a
- * room's setup, a proposal's input, a checkpoint's state, a mark's place) it
- * carries as opaque JSON values, measured (size, depth) and never
- * interpreted: every phone reads them strictly (`readToPhone`, in
- * `lockstep-wire.ts`; a table's game, its state). So a relay needs no rules
- * code, and an old server never refuses a newer build's moves.
+ * room's setup, a proposal's input, a checkpoint's state, a mark's place, a
+ * player's part) it carries as opaque JSON values, measured (size, depth) and
+ * never interpreted: every phone reads them strictly (`readToPhone`, in
+ * `lockstep-wire.ts`; a table's game, its state and a part). So a relay needs
+ * no rules code, and an old server never refuses a newer build's moves.
  *
  * This module imports nothing of the game: the server runs it as it is.
  */
 
 /**
  * The lockstep protocol's version: a message of another is refused ("update
- * the app"). 3 since MP6e (docs/proposals/multiplayer.md, "MP6: the plan",
- * "Lockstep 3"): a seat's going written into the log, checkpoints, pointing.
+ * the app"). 4 since MP7b (docs/proposals/multiplayer.md, "MP7: the plan"): a
+ * player's part brought to the host while a table gathers (`bring`,
+ * `brought`), and the game a lobby gathers for (`Lobby.game`). 3 since MP6e
+ * ("MP6: the plan", "Lockstep 3"): a seat's going written into the log,
+ * checkpoints, pointing.
  */
-export const LOCKSTEP_PROTOCOL = 3
+export const LOCKSTEP_PROTOCOL = 4
 
 /** The caps on a message. */
 export const WIRE_LIMITS = {
@@ -46,6 +49,13 @@ export const WIRE_LIMITS = {
   seq: 10_000_000,
   /** A mark's place (`point`), as JSON, in characters: a mark is a few numbers. */
   point: 200,
+  /**
+   * A player's part (`bring`, lockstep 4), as JSON, in characters. A dive's is
+   * a player's heroes going down, each a code and the sheet their first
+   * level's choices open with, and their own cards: four heroes of level 20
+   * and every card the game has come to well under a tenth of it.
+   */
+  part: 200_000,
   /** The build's text ("0.1.0+201c9a8"). */
   build: 64,
   /** Players at a table: the seats, and a DM beside them. */
@@ -109,15 +119,31 @@ export interface Envelope {
 }
 
 /**
+ * The games a lobby gathers for, beside a scenario's (lockstep 4): a dive's
+ * (docs/proposals/multiplayer.md, "MP7: the plan"), each player who sits
+ * bringing their part to the host (`bring`).
+ */
+export type LobbyGame = 'dive'
+export const LOBBY_GAMES: readonly LobbyGame[] = ['dive']
+
+/**
  * A table being gathered, before it opens (docs/proposals/self-hosted-servers.md,
  * slice SH0, "a lobby"): what it plays, who has sat down, who plays which
  * seat, and whether the host sits as the Author. The host keeps it; the
  * relay keeps who sat (each by their name), and passes it to everyone.
  * Nothing in it tells of the fight beyond the scenario's title and its
- * heroes' names: no monster, hidden or seen.
+ * heroes' names: no monster, hidden or seen. Since lockstep 4 it says which
+ * game it gathers for (`game`): a dive's, or left out, a scenario's.
  */
 export interface Lobby {
-  /** The scenario's title. */
+  /**
+   * The game it gathers for (lockstep 4): `dive`, a dive's table (MP7), whose
+   * players each bring their part to the host (`bring`) and which has no
+   * Author; left out, a scenario's. A server lists its tables by it
+   * (`TableListing.game`).
+   */
+  game?: LobbyGame
+  /** The scenario's title; a dive's, its book's line (MP7c). */
   title: string
   /** The seats, in seat order, by their heroes' names. */
   seats: string[]
@@ -236,6 +262,7 @@ export type RelayIn = Envelope &
     | { t: 'gather'; lobby: Lobby }
     | { t: 'sit'; name: string }
     | { t: 'claim'; seat: number; take: boolean }
+    | { t: 'bring'; part: Opaque }
     | { t: 'open'; setup: Opaque; players: string[]; host: number }
     | { t: 'join'; player: number; have: number }
     | { t: 'propose'; input: Opaque }
@@ -264,6 +291,7 @@ export type RelayOut = Envelope &
     | { t: 'entry'; entry: RelayEntry }
     | { t: 'print'; player: number; seq: number; fp: string }
     | { t: 'point'; player: number; at: Opaque }
+    | { t: 'brought'; player: number; part: Opaque }
     | { t: 'presence'; present: boolean[] }
     | { t: 'refuse'; reason: RefuseReason; want: string }
   )
@@ -355,12 +383,20 @@ export class EnvelopeReader extends Reader {
   }
 }
 
-/** A lobby from untrusted data: its names as a scenario's names are, its claims in range. */
+/**
+ * A lobby from untrusted data: its names as a scenario's names are, its claims
+ * in range; since lockstep 4 its game, a dive's (`LOBBY_GAMES`) with no Author,
+ * or left out.
+ */
 export function readLobby(r: EnvelopeReader, value: unknown, where: string): Lobby | undefined {
-  const o = r.shape(value, where, ['title', 'seats', 'players', 'claims', 'author'])
+  const keys = ['title', 'seats', 'players', 'claims', 'author']
+  const o = r.shape(value, where, [...keys, 'game'], keys)
   if (o === undefined) return undefined
+  const rawGame = r.field(o, 'game')
+  const game = rawGame === undefined ? undefined : r.oneOf(rawGame, `${where}.game`, LOBBY_GAMES)
   const title = r.text(r.field(o, 'title'), `${where}.title`, WIRE_LIMITS.title)
   const author = r.bool(r.field(o, 'author'), `${where}.author`)
+  if (rawGame !== undefined && game === undefined) return undefined
   const seatList = r.list(r.field(o, 'seats'), `${where}.seats`, WIRE_LIMITS.seats)
   const playerList = r.list(r.field(o, 'players'), `${where}.players`, WIRE_LIMITS.players)
   const claimList = r.list(r.field(o, 'claims'), `${where}.claims`, WIRE_LIMITS.seats)
@@ -390,7 +426,11 @@ export function readLobby(r: EnvelopeReader, value: unknown, where: string): Lob
     if (c === undefined) return undefined
     claims.push(c)
   }
-  return { title, seats, players, claims, author }
+  if (game === 'dive' && author) {
+    r.problem(`${where}.author`, 'should be false: a dive’s table has no Author')
+    return undefined
+  }
+  return { ...(game === undefined ? {} : { game }), title, seats, players, claims, author }
 }
 
 /** Players' names, each as a scenario's names are read. */
@@ -439,20 +479,35 @@ export function readCheckpoint(
     : { seq, state, fp }
 }
 
+/** Any JSON value, as `opaque` reads one, its text at most `most` characters: carried unread. */
+function measured(r: EnvelopeReader, value: unknown, where: string, most: number): Opaque {
+  const read = r.opaque(value, where)
+  if (r.problems.length > 0) return undefined
+  const text = JSON.stringify(read)
+  if (text === undefined || text.length > most) {
+    r.problem(where, `should be JSON of at most ${most} characters`)
+    return undefined
+  }
+  return read
+}
+
 /**
  * A mark's place from untrusted data (`point`, lockstep 3): any JSON value, as
  * `opaque` reads one, its text at most `WIRE_LIMITS.point` characters. What it
  * marks is the game's to read (MP7 draws it): no rule ever does.
  */
 export function readMark(r: EnvelopeReader, value: unknown, where: string): Opaque {
-  const at = r.opaque(value, where)
-  if (r.problems.length > 0) return undefined
-  const text = JSON.stringify(at)
-  if (text === undefined || text.length > WIRE_LIMITS.point) {
-    r.problem(where, `should be JSON of at most ${WIRE_LIMITS.point} characters`)
-    return undefined
-  }
-  return at
+  return measured(r, value, where, WIRE_LIMITS.point)
+}
+
+/**
+ * A player's part from untrusted data (`bring` and `brought`, lockstep 4): any
+ * JSON value, as `opaque` reads one, its text at most `WIRE_LIMITS.part`
+ * characters, carried unread to the host. What it holds is the game's to read,
+ * strictly (a dive's: their heroes and their own, `readDivePart`, MP7b).
+ */
+export function readPart(r: EnvelopeReader, value: unknown, where: string): Opaque {
+  return measured(r, value, where, WIRE_LIMITS.part)
 }
 
 /** The envelope's `v`, `build` and `room`, and the message's type among `types`. */
@@ -509,6 +564,7 @@ export function readRelayIn(value: unknown): WireResult<RelayIn> {
         'gather',
         'sit',
         'claim',
+        'bring',
         'open',
         'join',
         'propose',
@@ -526,6 +582,12 @@ export function readRelayIn(value: unknown): WireResult<RelayIn> {
           if (r.shape(o, '', [...ENVELOPE, 'lobby']) === undefined) return undefined
           const lobby = readLobby(r, r.field(o, 'lobby'), 'lobby')
           return lobby === undefined ? undefined : { ...env, t, lobby }
+        }
+        case 'bring': {
+          // A player's part (lockstep 4), carried unread to the host, measured as a setup is.
+          if (r.shape(o, '', [...ENVELOPE, 'part']) === undefined) return undefined
+          const part = readPart(r, r.field(o, 'part'), 'part')
+          return r.problems.length > 0 ? undefined : { ...env, t, part }
         }
         case 'sit': {
           if (r.shape(o, '', [...ENVELOPE, 'name']) === undefined) return undefined

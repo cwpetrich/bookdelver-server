@@ -3,10 +3,11 @@
 **Status: normative, pre-release.** The Bookdelver app and the reference
 server (`packages/server`) follow this document, and anyone may write
 another server from it. Until the first public release it changes in place
-with the beta. At release, session protocol 1 and lockstep protocol 3 are
+with the beta. At release, session protocol 1 and lockstep protocol 4 are
 frozen and change only by new versions. The reasoning is in
-`docs/proposals/self-hosted-servers.md`, and lockstep 3's in
-`docs/proposals/multiplayer.md`, "MP6: the plan".
+`docs/proposals/self-hosted-servers.md`, lockstep 3's in
+`docs/proposals/multiplayer.md`, "MP6: the plan", and lockstep 4's in "MP7:
+the plan" there (MP7b).
 
 The readers named here are in `packages/core`. They import nothing of the
 game: `relay-wire.ts`, `relay.ts`, `session-wire.ts`, `reader.ts` and
@@ -64,7 +65,12 @@ messages strictly (`readToServer`, `readFromServer`):
 - **`notice`**: plain text of up to 280 characters, and may be empty. The app
   never shows it as a link or as rich text.
 - **`tables.list`**: up to 50 entries of
-  `{ room, title, host, players, free, build, open, you? }` (`you`: the asker's own place at an open table).
+  `{ room, game?, title, host, hostId?, players, free, build, open, you? }`:
+  - `game`: the game the table was gathered for, as its lobby named it
+    (lockstep 4): `dive`; left out, a scenario's, or a table opened without
+    gathering. So each screen lists its own tables.
+  - `hostId`: the host's member id, what a phone blocks or reports them by.
+  - `you`: the asker's own place at an open table.
 - **Refusals** (`SessionRefuse`): `version` (with `want`, the version
   needed), `invite`, `secret`, `name`, `slow`, `garbled`, `full`,
   `banned`, `removed`, `forbidden`.
@@ -155,37 +161,44 @@ idle }`, and reports `{ id, by, member?: { id, name }, room?, reason, at }`.
   lists `entry: { id, title }`.
 - **`leave { forget: true }`** deletes the member's entries too.
 
-## The table layer: lockstep `v` 3
+## The table layer: lockstep `v` 4
 
 These are DM9's lockstep messages (`docs/proposals/dm-scenarios.md`, "DM9
-as built"), scoped to a room, and lockstep 3's beside them
+as built"), scoped to a room, lockstep 3's beside them
 (`docs/proposals/multiplayer.md`, "MP6: the plan", "Lockstep 3"): a seat's
-going written into the log, the lead phone's checkpoint, and a mark. Every
-message has `v: 3`, `build` (the app's version and commit, 1 to 64
-characters), `room` (6 characters of the share codes' alphabet) and `t`. A
-message of another version is refused with `protocol`: a phone or a server
-still on lockstep 2 must update.
+going written into the log, the lead phone's checkpoint, and a mark; and
+lockstep 4's ("MP7: the plan", MP7b): a player's part brought to the host
+while a table gathers, and the game a lobby gathers for. Every message has
+`v: 4`, `build` (the app's version and commit, 1 to 64 characters), `room`
+(6 characters of the share codes' alphabet) and `t`. A message of another
+version is refused with `protocol`: a phone or a server still on lockstep 3
+must update.
 
 **A relay reads only the envelope** (`readRelayIn`). That means the kind,
-the room, the build, the sequence numbers, and an `open`'s players and
-host. It carries the payloads unread: an `open`'s `setup`, a `propose`'s
-`input`, a `checkpoint`'s `state` and a `point`'s `at`. It measures them:
+the room, the build, the sequence numbers, a lobby, and an `open`'s players
+and host. It carries the payloads unread: an `open`'s `setup`, a `propose`'s
+`input`, a `checkpoint`'s `state`, a `point`'s `at` and a `bring`'s `part`.
+It measures them:
 
 - any JSON value nested at most 16 deep;
 - no `__proto__`, `constructor` or `prototype` key;
 - a mark's place (`at`) at most 200 characters as JSON (`WIRE_LIMITS.point`);
+- a player's part (`part`) at most 200,000 characters as JSON
+  (`WIRE_LIMITS.part`);
 - copied, never kept as received.
 
-Every phone reads every payload strictly (`readToPhone`), a checkpoint's
-state by its game when it starts from one. An entry whose input no phone can
-read is dropped by every phone alike (verdict `garbled`), so the table goes
-on.
+Every phone reads every payload strictly, by its game's own readers (a
+scenario's: `readToPhone`; a dive's: `readDiveSetup`, `readDiveTableInput`,
+and a part, `readDivePart`), a checkpoint's state by its game when it starts
+from one. An entry whose input no phone can read is dropped by every phone
+alike (verdict `garbled`), so the table goes on.
 
 | A phone sends                   | Meaning                                                                               |
 | ------------------------------- | ------------------------------------------------------------------------------------- |
 | `gather { lobby }`              | The host gathers a table before it opens, and again on each change                    |
 | `sit { name }`                  | A phone sits down at a table being gathered                                           |
 | `claim { seat, take }`          | A player takes a free seat, or leaves one of theirs                                   |
+| `bring { part }`                | A player who sat brings the host their part, and again on any change                  |
 | `open { setup }`                | The host opens the room. After a lobby, everyone who sat is seated                    |
 | `join { player, have }`         | Take player `player`'s place, holding `have` entries (every one before entry `have`)  |
 | `propose { input }`             | An input for the relay to put in order                                                |
@@ -204,11 +217,31 @@ on.
 | `entry { entry }`                                            | An entry in order, to every phone, the sender too: `{ seq, from, input }`, or a going, `{ seq, from, gone }`            |
 | `print { player, seq, fp }`                                  | A phone's fingerprint, passed on                                                                                        |
 | `point { player, at }`                                       | A player's mark, passed on to every other phone                                                                         |
+| `brought { player, part }`                                   | A part player `player` brought, to the host alone: `player` their place in the lobby as it stands                       |
 | `presence { present }`                                       | Which players have a phone here                                                                                         |
 | `refuse { reason, want }`                                    | Turned away. `want` is the room's build (`-` before a room opens)                                                       |
 
 Refusals (`RefuseReason`): `build`, `protocol`, `no-room`, `open`, `taken`,
 `player`, `full`, `garbled`, `crowd`, `name`, `slow`, `closed`, `kicked`.
+
+**A lobby** (`gather`'s and `lobby`'s): `{ game?, title, seats, players,
+claims, author }`, the players by name in the order they sat, the host
+first, and who plays each seat (a player's index, or -1). Its `game`, since
+lockstep 4, is `dive` for a dive's table, whose players each bring the host
+their part and which has no Author (`author` false); left out, a
+scenario's. A server lists its tables by it (`tables`' `game`).
+
+**A player's part** (`bring`, lockstep 4): what a player who sat at a table
+being gathered brings its host, carried unread (a dive's: their heroes going
+down and their own, `DivePart`, which the host folds into the setup it opens
+with). The relay passes it to the host's connection alone, as
+`brought { player, part }`, `player` the sender's place in the lobby as it
+stands then, and keeps none: not in the log, not numbered, not on disk.
+
+- Once the room opens, refused with `open`, as every lobby's message is;
+  with no table gathered, `no-room`; from another build, `build`.
+- From the host, whose own part stays on its phone, or from a phone that
+  hasn't sat, dropped.
 
 **A seat's going** (`{ seq, from, gone }`): the relay's own word that player
 `from` went, written into the log in its place in the order, so every phone
@@ -254,6 +287,8 @@ has. Entry numbers run on past it.
   from the first entry, as lockstep 2 did.
 - **A mark goes to every other seated phone.** It is never kept, numbered or
   sent back to its sender.
+- **A part goes to the host alone** (lockstep 4), while the table gathers,
+  never kept, as above.
 - **On a server, a seat belongs to a person.** It belongs to the member
   whose connection first took it. That member may take it back from another
   connection, and nobody else may take it (`taken`).
@@ -269,8 +304,15 @@ has. Entry numbers run on past it.
 **Rules every phone keeps** (the relay doesn't need them):
 
 - Apply entries only in order, and only at settled points.
-- Compare prints with the host's after every entry.
-- On a difference, replay from the log once; if it still differs, the
+- Compare prints with the host's after every entry. A dive's phone compares
+  with the lead phone's: the host's, or while the host has no phone here,
+  the lowest player's who has one (the lead compares with nobody).
+- A dive's phone sends one print for the entries it plays at once (a frame's,
+  or a catch-up's as it comes back), the last one's, keeping and checking
+  every one itself: a fault shows in every print after it, and a phone that
+  fell behind would otherwise send hundreds at once, past a server's rate.
+- On a difference, replay from the log once (from the checkpoint the relay
+  sends, once the entries before it are let go); if it still differs, the
   table is `broken`.
 - Only the host sends `control`.
 - An entry stamped with this phone's player that it never proposed is
@@ -281,17 +323,32 @@ has. Entry numbers run on past it.
   `left` and `lost` into its band's `away`, and `idle` too if the band held
   someone up at that entry; any other going is taken as nothing (the dive
   paused, the band away already, the dive over).
-- **The lead phone** sends a checkpoint when one is due, and says `idle`
-  for a player who has held someone up for 2 minutes. A phone that can't
-  start from a checkpoint it is sent stops (`checkpoint`): a scenario's
-  fight keeps none.
+- **The lead phone** sends a checkpoint when one is due (a dive's: at each
+  page turned, each pause taken, and every 1,000 entries, so the log since
+  holds at most a thousand or so), and says `idle` for a player who has held
+  someone up for 2 minutes, by the time its program hands it. A dive's phone
+  starts from a checkpoint it is sent (a late phone, or one out of step); one
+  that can't stops (`checkpoint`): a scenario's fight keeps none.
+- **A table opened from a dive kept at a pause**: each phone holding its own
+  copy of the paused dive holds the table's to it, and stops if it differs
+  (`kept`); a phone with none takes the table's.
+- **The host's phone keeps each player's latest part** (lockstep 4) by their
+  name as the lobby has it: carried over as they rename, let go as they leave
+  (the relay numbers the players again then), all let go once the table opens.
+  Its game reads each strictly; a game that takes none (a scenario's) reads no
+  `brought`.
+- **A lobby's message that crosses the opening** (a part brought again, or a
+  seat claimed, as the host opens) is refused with `open`; a phone already
+  seated takes that refusal as said, and plays on.
 
 ## Hidden information
 
-Only hero decisions travel, plus one print per entry, a mark now and then,
-and a checkpoint from the lead phone. No message, and no pause, comes from
-a monster's turn, hidden or seen. Every phone holds the whole game, and so
-does a server's operator, who can read any setup, checkpoint and log.
+Only hero decisions travel, plus a print per entry (a dive's phone, one for
+the entries it plays at once), a mark now and then, a checkpoint from the
+lead phone, and while a table gathers each player's part to its host. No
+message, and no pause, comes from a monster's turn, hidden or seen. Every
+phone holds the whole game, and so does a server's operator, who can read any
+setup, checkpoint, part and log.
 
 ## Conformance
 
@@ -314,4 +371,9 @@ wss://…`). The suite covers:
     welcomed from it;
   - entries numbered past 5,000, with `full` counted from the checkpoint;
   - a restart keeping the checkpoint;
-  - each member's goings counted, and none counted for a kick.
+  - each member's goings counted, and none counted for a kick;
+- lockstep 4:
+  - a part brought to the host alone, with the player's place, and kept by
+    nobody; one past its cap refused; none once the table opens;
+  - a table listed by its lobby's game, as it gathers, once it opens and over
+    a restart, and a scenario's listed with none.

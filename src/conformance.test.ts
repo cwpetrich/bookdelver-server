@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { crc32, crcHex, toBase64Url, utf8Encode } from './shared/codec.ts'
-import { LOCKSTEP_PROTOCOL, TABLE_WAITS } from './shared/relay-wire.ts'
+import { LOCKSTEP_PROTOCOL, TABLE_WAITS, WIRE_LIMITS } from './shared/relay-wire.ts'
 import { type FromServer, decodeInvite, readFromServer } from './shared/session-wire.ts'
 import { LIMITS, type RunningServer, startServer } from './server.ts'
 
@@ -16,10 +16,11 @@ import { LIMITS, type RunningServer, startServer } from './server.ts'
  * refusals), a table gathered, opened and played by the protocol's messages
  * alone (its payloads opaque, as the server carries them), a reconnect
  * replayed, a seat kept for its person, a restart, a room closed when idle,
- * the caps and the WebSocket layer; and lockstep 3's (a seat's going, the
- * lead phone's checkpoint, entries past 5,000, marks, the members' goings).
- * It needs nothing of the game: it runs where the server is published as
- * well as in the Bookdelver repository.
+ * the caps and the WebSocket layer; lockstep 3's (a seat's going, the
+ * lead phone's checkpoint, entries past 5,000, marks, the members' goings);
+ * and lockstep 4's (a player's part brought to the host alone, a table listed
+ * by the game its lobby named). It needs nothing of the game: it runs where
+ * the server is published as well as in the Bookdelver repository.
  */
 
 const BUILD = '0.1.0+conformance'
@@ -580,6 +581,102 @@ describe('lockstep 3, by the protocol alone', () => {
       })
     },
   )
+})
+
+describe('lockstep 4, by the protocol alone', () => {
+  /** A dive's lobby: what a phone gathers a dive's table with. */
+  const DIVE_LOBBY = { ...LOBBY, game: 'dive', title: 'A book of level 5 · Normal', claims: [0, 0] }
+  /** A player's part: what the server carries to the host and never reads. */
+  const PART = {
+    seats: [{ code: 'bdhero4.nothing-a-server-reads', xp: 120, choices: { sheet: { deep: [1] } } }],
+    own: { cards: [], pace: 'slow', march: 'sturdy' },
+  }
+  /** Every message of type `t` a connection got. */
+  const all = (c: Client, t: string) => c.got.filter((m) => (m as { t?: string }).t === t)
+
+  it('passes a part a player brings to the host alone, refuses one once the table opens, and lists a table by its game', async () => {
+    const { s, data } = await server()
+    const sam = await hello(s.port, 1, { invite: inviteOf(s.ownerInvite()!), name: 'Sam' })
+    await sam.session('server')
+    const kiku = await hello(s.port, 2, { invite: inviteOf(s.invite('author', 3)), name: 'Kiku' })
+    await kiku.session('server')
+    const ana = await hello(s.port, 3, { invite: inviteOf(s.invite()), name: 'Ana' })
+    await ana.session('server')
+    sam.send({ sv: 1, t: 'table' })
+    const { room } = await sam.session('room')
+    sam.send({ ...env(room), t: 'gather', lobby: DIVE_LOBBY })
+    expect(await sam.next(typed('lobby'))).toMatchObject({ lobby: { game: 'dive' } })
+    kiku.send({ ...env(room), t: 'sit', name: 'Kiku' })
+    expect(await kiku.next(typed('lobby'))).toMatchObject({ you: 1, lobby: { game: 'dive' } })
+    ana.send({ ...env(room), t: 'sit', name: 'Ana' })
+    await sam.next(typed('lobby', (m) => (m.lobby as { players: string[] }).players.length === 3))
+    // Listed by its lobby's game, as it gathers.
+    let from = sam.got.length
+    sam.send({ sv: 1, t: 'tables' })
+    expect((await sam.session('tables', from)).list).toEqual([
+      {
+        hostId: expect.stringMatching(/^[0-9A-Z]{8}$/),
+        room,
+        game: 'dive',
+        title: 'A book of level 5 · Normal',
+        host: 'Sam',
+        players: 3,
+        free: 0,
+        build: BUILD,
+        open: false,
+      },
+    ])
+    // Kiku brings her part: to Sam alone, as it came, with her place at the table.
+    kiku.send({ ...env(room), t: 'bring', part: PART })
+    expect(await sam.next(typed('brought'))).toEqual({
+      ...env(room),
+      t: 'brought',
+      player: 1,
+      part: PART,
+    })
+    // Ana's past a part's cap doesn't read; the host's own goes nowhere.
+    ana.send({ ...env(room), t: 'bring', part: 'x'.repeat(WIRE_LIMITS.part) })
+    expect(await ana.next(typed('refuse'))).toMatchObject({ reason: 'garbled' })
+    sam.send({ ...env(room), t: 'bring', part: PART })
+    ana.send({ ...env(room), t: 'bring', part: { changed: true } })
+    expect(await sam.next(typed('brought', (m) => m.player === 2))).toMatchObject({
+      part: { changed: true },
+    })
+    // Opened: listed open with its game; a part brought now is refused as any lobby's message is.
+    sam.send({ ...env(room), t: 'open', setup: { ...SETUP, players: ['Sam', 'Kiku', 'Ana'] } })
+    for (const c of [sam, kiku, ana]) await c.next(typed('welcome'))
+    kiku.send({ ...env(room), t: 'bring', part: PART })
+    expect(await kiku.next(typed('refuse'))).toMatchObject({ reason: 'open' })
+    from = sam.got.length
+    sam.send({ sv: 1, t: 'tables' })
+    expect((await sam.session('tables', from)).list).toEqual([
+      expect.objectContaining({ room, game: 'dive', open: true, you: 0 }),
+    ])
+    // Nobody but the host was brought a part, and the host just the two, each once.
+    expect(all(sam, 'brought').map((m) => (m as { player: number }).player)).toEqual([1, 2])
+    expect([all(kiku, 'brought'), all(ana, 'brought')]).toEqual([[], []])
+    // The room's file keeps its game with its start, and no part.
+    const start = readFileSync(join(data, 'rooms', `${room}.jsonl`), 'utf8').split('\n')[0]!
+    expect(JSON.parse(start)).toMatchObject({ room, game: 'dive' })
+    expect(readFileSync(join(data, 'rooms', `${room}.jsonl`), 'utf8')).not.toContain(
+      'nothing-a-server-reads',
+    )
+    // Over a restart, listed by its game still; a scenario's table beside it lists none.
+    await s.close()
+    servers.splice(servers.indexOf(s), 1)
+    const { s: again } = await server(data)
+    const sam2 = await hello(again.port, 1)
+    await sam2.session('server')
+    sam2.send({ sv: 1, t: 'table' })
+    const { room: other } = await sam2.session('room')
+    sam2.send({ ...env(other), t: 'gather', lobby: LOBBY })
+    await sam2.next(typed('lobby'))
+    from = sam2.got.length
+    sam2.send({ sv: 1, t: 'tables' })
+    const listed = (await sam2.session('tables', from)).list
+    expect(listed.find((t) => t.room === room)).toMatchObject({ game: 'dive', open: true })
+    expect(listed.find((t) => t.room === other)).not.toHaveProperty('game')
+  })
 })
 
 describe('the host’s tools (SH2)', () => {
