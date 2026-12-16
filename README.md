@@ -244,9 +244,18 @@ A release goes like this:
 4. **Commit** with the no-reply identity:
    `git -c user.name=cwpetrich -c user.email=6043021+cwpetrich@users.noreply.github.com commit -am "bookdelver-server X.Y.Z"`.
 5. **Tag and push:** `git tag vX.Y.Z && git push origin main vX.Y.Z`. The tag
-   builds and pushes the image (`.github/workflows/image.yml`).
-6. **npm**, by the npm account's owner: `npm login`, then `npm publish`
-   (`prepack` builds the bundle).
+   builds and pushes the image (`.github/workflows/image.yml`) and publishes
+   the package to npm (`.github/workflows/publish.yml`) by npm's trusted
+   publishing: no token, no login, provenance attached (`prepack` builds the
+   bundle).
+
+npm trusts the workflow, not a person, once it is set up on npmjs.com:
+bookdelver-server > Settings > Trusted publishing > GitHub Actions, owner
+`cwpetrich`, repository `bookdelver-server`, workflow `publish.yml`, no
+environment. That page exists only once the package does, so the first
+version is published by hand by the npm account's owner (`npm publish`, with
+two-factor or a short-lived granular token), and every version after it by the
+tag.
 
 ## Licence
 

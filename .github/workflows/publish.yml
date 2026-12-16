@@ -1,0 +1,29 @@
+# The npm package, on each version tag: published by npm's trusted publishing
+# (OIDC), with no token stored anywhere and provenance attached. npm trusts this
+# file by name (bookdelver-server's settings on npmjs.com > Trusted publishing:
+# cwpetrich/bookdelver-server, workflow publish.yml), so keep the name. The
+# tests run first; a version already on npm fails here and changes nothing.
+name: publish
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm publish
