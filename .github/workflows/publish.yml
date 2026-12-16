@@ -32,7 +32,7 @@ jobs:
           code=$(curl -sS -o answer.json -w '%{http_code}' -X POST \
             -H "Authorization: Bearer $id" \
             "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/$name")
-          if [ "$code" = 200 ] && jq -e '.token' answer.json >/dev/null; then
+          if [ "${code:0:1}" = 2 ] && jq -e '.token' answer.json >/dev/null; then
             echo "npm trusts this workflow for $name: a tag will publish."
             rm -f answer.json
           else
